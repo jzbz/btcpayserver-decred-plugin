@@ -66,6 +66,7 @@
                     <div class="form-group mb-3">
                         <label asp-for="InvoiceSettledConfirmationThreshold" class="form-label">Confirmation Threshold</label>
                         <input asp-for="InvoiceSettledConfirmationThreshold" type="number" class="form-control" placeholder="Use store speed policy" min="0" />
+                        <span asp-validation-for="InvoiceSettledConfirmationThreshold" class="text-danger"></span>
                         <span class="text-muted small">
                             Number of confirmations required before a payment is considered settled.
                             Leave empty to use the store's default speed policy.

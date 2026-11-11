@@ -32,8 +32,8 @@ public class JsonRpcClient
             ["params"] = parameters != null ? JArray.FromObject(parameters) : new JArray()
         };
 
-        var content = new StringContent(request.ToString(Formatting.None), Encoding.UTF8, "application/json");
-        var response = await _httpClient.PostAsync(_rpcUri, content, cancellationToken);
+        using var content = new StringContent(request.ToString(Formatting.None), Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync(_rpcUri, content, cancellationToken);
         var responseString = await response.Content.ReadAsStringAsync(cancellationToken);
 
         JObject responseJson;
@@ -56,6 +56,13 @@ public class JsonRpcClient
             var errorCode = responseJson["error"]["code"]?.Value<int>() ?? -1;
             throw new JsonRpcException(errorCode, errorMessage);
         }
+
+        // dcrwallet answers 200 even for JSON-RPC errors, so a failure status
+        // with no error object comes from something in between (a proxy, an
+        // ingress). Its body is not a result and must not be read as one.
+        if (!response.IsSuccessStatusCode)
+            throw new JsonRpcException((int)response.StatusCode,
+                $"Wallet returned HTTP {(int)response.StatusCode} without a JSON-RPC error");
 
         var result = responseJson["result"];
         if (result == null || result.Type == JTokenType.Null)

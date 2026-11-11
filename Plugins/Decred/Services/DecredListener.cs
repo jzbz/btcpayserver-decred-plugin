@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,6 +41,12 @@ public class DecredListener : EventHostedServiceBase
         _logger = logger;
     }
 
+    // dcrwallet caps a request at 4 MB; a thousand addresses is about 40 kB.
+    const int AddressesPerRequest = 1000;
+
+    // Stopwatch timestamp of the most recent scan's start.
+    long _lastScanStarted = long.MinValue;
+
     PaymentMethodId Pmi => PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
 
     protected override void SubscribeToEvents()
@@ -56,126 +64,102 @@ public class DecredListener : EventHostedServiceBase
                     await UpdateAnyPendingPayments(stateChange.CryptoCode, cancellationToken);
                 break;
 
-            case DecredEvent { BlockHash: not null } blockEvent:
-                await UpdateAnyPendingPayments(blockEvent.CryptoCode, cancellationToken);
-                break;
-
-            case DecredEvent { TransactionHash: not null } txEvent:
-                // "poll" is a synthetic event from the summary updater
-                if (txEvent.TransactionHash == "poll")
-                    await UpdateAnyPendingPayments(txEvent.CryptoCode, cancellationToken);
-                else
-                    await OnTransactionUpdated(txEvent.CryptoCode, txEvent.TransactionHash, cancellationToken);
+            case DecredEvent poll:
+                // Events are handled one at a time, so re-checks requested while
+                // a scan is running queue up behind it. A scan that started after
+                // a request was made already covers it; running the backlog one
+                // by one would only fall further behind.
+                if (poll.RequestedAt > _lastScanStarted)
+                    await UpdateAnyPendingPayments(poll.CryptoCode, cancellationToken);
                 break;
         }
     }
 
     async Task UpdateAnyPendingPayments(string cryptoCode, CancellationToken cancellationToken)
     {
-        var invoices = await _invoiceRepository.GetMonitoredInvoices(Pmi, cancellationToken);
+        _lastScanStarted = Stopwatch.GetTimestamp();
 
-        foreach (var invoice in invoices)
+        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
+        if (walletClient == null) return;
+
+        var invoices = await _invoiceRepository.GetMonitoredInvoices(Pmi, cancellationToken);
+        var monitored = invoices
+            .Select(invoice => (Invoice: invoice, Address: invoice.GetPaymentPrompt(Pmi)?.Destination))
+            .Where(m => m.Address != null)
+            .ToList();
+        if (monitored.Count == 0) return;
+
+        ILookup<string, ListTransactionsEntry> received;
+        try
+        {
+            received = await GetReceivedByAddress(walletClient,
+                monitored.Select(m => m.Address).Distinct().ToArray(), cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Error fetching {CryptoCode} transactions for {Count} monitored invoices",
+                cryptoCode, monitored.Count);
+            return;
+        }
+
+        foreach (var (invoice, address) in monitored)
         {
             try
             {
-                var prompt = invoice.GetPaymentPrompt(Pmi);
-                if (prompt?.Destination == null) continue;
-
-                await CheckPaymentsForAddress(cryptoCode, invoice, prompt, cancellationToken);
+                // One entry per output: sum outputs of the same transaction paying
+                // this address so the payment is not undercounted.
+                foreach (var group in received[address].GroupBy(t => t.TxId))
+                {
+                    var first = group.First();
+                    await HandlePaymentData(cryptoCode, invoice, group.Key,
+                        group.Sum(t => t.Amount), first.Confirmations, first.Time, cancellationToken);
+                }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning(ex, "Error updating payments for invoice {InvoiceId}", invoice.Id);
             }
         }
     }
 
-    async Task OnTransactionUpdated(string cryptoCode, string txHash, CancellationToken cancellationToken)
+    // Fetches what the wallet received on the given addresses, keyed by address.
+    // dcrwallet walks its whole transaction history for each
+    // listaddresstransactions call, so all addresses go in one request rather
+    // than one request per invoice.
+    static async Task<ILookup<string, ListTransactionsEntry>> GetReceivedByAddress(
+        JsonRpcClient walletClient, string[] addresses, CancellationToken cancellationToken)
     {
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null) return;
-
+        var received = new List<ListTransactionsEntry>();
         try
         {
-            var tx = await walletClient.SendCommandAsync<GetTransactionResponse>(
-                "gettransaction", [txHash], cancellationToken);
-
-            if (tx.Details == null) return;
-
-            var invoices = await _invoiceRepository.GetMonitoredInvoices(Pmi, cancellationToken);
-
-            // A transaction can pay the same address through multiple outputs;
-            // sum them so the payment is not undercounted.
-            var receivedByAddress = tx.Details
-                .Where(d => d.Category == "receive" && d.Address != null)
-                .GroupBy(d => d.Address)
-                .ToDictionary(g => g.Key, g => g.Sum(d => d.Amount));
-
-            foreach (var invoice in invoices)
+            foreach (var chunk in addresses.Chunk(AddressesPerRequest))
             {
-                var prompt = invoice.GetPaymentPrompt(Pmi);
-                if (prompt?.Destination == null) continue;
-                if (!receivedByAddress.TryGetValue(prompt.Destination, out var amount)) continue;
+                var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
+                    "listaddresstransactions", [chunk], cancellationToken);
+                if (txs == null) continue;
 
-                await HandlePaymentData(cryptoCode, invoice, tx.TxId,
-                    amount, tx.Confirmations, tx.Time, cancellationToken);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error processing transaction {TxHash} for {CryptoCode}", txHash, cryptoCode);
-        }
-    }
-
-    async Task CheckPaymentsForAddress(string cryptoCode, InvoiceEntity invoice,
-        PaymentPrompt prompt, CancellationToken cancellationToken)
-    {
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null) return;
-
-        try
-        {
-            var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
-                "listaddresstransactions", [new[] { prompt.Destination }], cancellationToken);
-
-            if (txs == null) return;
-
-            // One entry per output: sum outputs of the same transaction paying
-            // this address so the payment is not undercounted.
-            foreach (var group in txs
-                .Where(t => t.Category == "receive" && t.Address == prompt.Destination)
-                .GroupBy(t => t.TxId))
-            {
-                var first = group.First();
-                await HandlePaymentData(cryptoCode, invoice, group.Key,
-                    group.Sum(t => t.Amount), first.Confirmations, first.Time, cancellationToken);
+                // The reply lists every output of each matching transaction, so
+                // a transaction paying addresses in two chunks comes back in
+                // both. Keeping only this chunk's addresses counts it once.
+                var wanted = chunk.ToHashSet();
+                received.AddRange(txs.Where(t =>
+                    t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
             }
         }
         catch (JsonRpcException)
         {
-            await CheckPaymentsViaListTransactions(cryptoCode, invoice, prompt, cancellationToken);
+            // The wallet rejected the address-scoped call; fall back to its most
+            // recent transactions, fetched once for all addresses.
+            received.Clear();
+            var wanted = addresses.ToHashSet();
+            var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
+                "listtransactions", ["*", (object)1000, (object)0], cancellationToken);
+            if (txs != null)
+                received.AddRange(txs.Where(t =>
+                    t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
         }
-    }
 
-    async Task CheckPaymentsViaListTransactions(string cryptoCode, InvoiceEntity invoice,
-        PaymentPrompt prompt, CancellationToken cancellationToken)
-    {
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null) return;
-
-        var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
-            "listtransactions", ["*", (object)1000, (object)0], cancellationToken);
-
-        if (txs == null) return;
-
-        foreach (var group in txs
-            .Where(t => t.Category == "receive" && t.Address == prompt.Destination)
-            .GroupBy(t => t.TxId))
-        {
-            var first = group.First();
-            await HandlePaymentData(cryptoCode, invoice, group.Key,
-                group.Sum(t => t.Amount), first.Confirmations, first.Time, cancellationToken);
-        }
+        return received.ToLookup(t => t.Address);
     }
 
     async Task HandlePaymentData(string cryptoCode, InvoiceEntity invoice,
@@ -243,21 +227,11 @@ public class DecredListener : EventHostedServiceBase
     static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)
     {
         var promptDetails = prompt.Details?.ToObject<DecredPaymentPromptDetails>();
-        var requiredConfirmations = promptDetails?.InvoiceSettledConfirmationThreshold
-            ?? ConfirmationRequired(invoice.SpeedPolicy);
+        var requiredConfirmations =
+            DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, invoice.SpeedPolicy);
 
         return confirmations >= requiredConfirmations
             ? PaymentStatus.Settled
             : PaymentStatus.Processing;
     }
-
-    // Mirrors the mapping the core Bitcoin listener uses for its speed policy.
-    static int ConfirmationRequired(SpeedPolicy speedPolicy) => speedPolicy switch
-    {
-        SpeedPolicy.HighSpeed => 0,
-        SpeedPolicy.MediumSpeed => 1,
-        SpeedPolicy.LowMediumSpeed => 2,
-        SpeedPolicy.LowSpeed => 6,
-        _ => 6
-    };
 }

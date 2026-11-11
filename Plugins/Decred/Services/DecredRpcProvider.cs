@@ -40,8 +40,6 @@ public class DecredRpcProvider
         _walletClients = walletClients.ToImmutable();
     }
 
-    public bool HasSummary(string cryptoCode) => _summaries.ContainsKey(cryptoCode);
-
     public DecredLikeSummary GetSummary(string cryptoCode)
     {
         _summaries.TryGetValue(cryptoCode, out var summary);
@@ -77,7 +75,6 @@ public class DecredRpcProvider
 
             var walletInfo = await walletClient.SendCommandAsync<WalletGetInfoResponse>(
                 "getinfo", cancellationToken: cancellationToken);
-            summary.CurrentHeight = walletInfo.Blocks;
             summary.WalletHeight = walletInfo.Blocks;
             summary.WalletAvailable = true;
             summary.UpdatedAt = DateTimeOffset.UtcNow;
@@ -114,7 +111,6 @@ public class DecredRpcProvider
 public class DecredLikeSummary
 {
     public bool Synced { get; set; }
-    public long CurrentHeight { get; set; }
     public long WalletHeight { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
     public bool WalletAvailable { get; set; }

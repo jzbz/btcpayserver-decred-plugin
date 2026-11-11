@@ -57,7 +57,7 @@ dotnet build Plugins/Decred/BTCPayServer.Plugins.Decred.csproj
 dotnet run --project Tests/HarnessTest.csproj
 ```
 
-All 8 tests should pass.
+All tests should pass.
 
 ## 5. Set up PostgreSQL for BTCPayServer
 
@@ -99,9 +99,9 @@ BTCPayServer should start at `http://localhost:23002` (regtest default port).
 
 Look for these lines in the output to confirm the plugin loaded:
 ```
-Running plugin BTCPayServer.Plugins.Decred - 1.0.0.0
+Running plugin BTCPayServer.Plugins.Decred - <version>
 Supported chains: BTC,DCR
-DCR daemon availability changed to True
+DCR wallet availability changed to True
 ```
 
 ## 7. Configure BTCPayServer
@@ -113,7 +113,7 @@ DCR daemon availability changed to True
 5. Click "Decred" in the left sidebar
 6. Check "Enable DCR payments" and click Save
 
-The settings page shows daemon and wallet status. Both should show "Available".
+The settings page shows the wallet status, which should read "Available".
 
 ## 8. Test a payment
 
@@ -210,10 +210,7 @@ Note: the harness trading1 wallet is already unlocked, so sending works without 
 - The listener polls every 15 seconds - wait a moment
 - Mine a block to trigger confirmation: `cd ~/dextest/dcr/harness-ctl && ./mine-alpha 1`
 - Check BTCPayServer logs for "Payment detected" messages
-- You can also trigger a check via the callback endpoint:
-  ```bash
-  curl http://localhost:23002/DecredLikeDaemonCallback/block?cryptoCode=DCR&hash=test
-  ```
+- There is no endpoint to trigger a check by hand: the next poll is the trigger
 
 **Store settings don't save (404 on Save):**
 - Make sure you rebuilt and recopied the plugin after the latest changes

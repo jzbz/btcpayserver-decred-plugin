@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -61,7 +62,7 @@ public class DecredLikeSummaryUpdaterHostedService : IHostedService, IDisposable
                         _eventAggregator.Publish(new DecredEvent
                         {
                             CryptoCode = cryptoCode,
-                            TransactionHash = "poll"
+                            RequestedAt = Stopwatch.GetTimestamp()
                         });
                     }
                 }

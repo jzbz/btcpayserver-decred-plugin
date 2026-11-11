@@ -39,7 +39,8 @@ public class DecredCheckoutModelExtension : ICheckoutModelExtension
             var promptDetails = context.Handler.ParsePaymentPromptDetails(context.Prompt.Details)
                 as DecredPaymentPromptDetails;
             context.Model.ReceivedConfirmations = paymentData.ConfirmationCount;
-            context.Model.RequiredConfirmations = promptDetails?.InvoiceSettledConfirmationThreshold ?? 1;
+            context.Model.RequiredConfirmations = DecredPaymentPromptDetails.RequiredConfirmations(
+                promptDetails, context.InvoiceEntity.SpeedPolicy);
         }
 
         var paymentLink = _paymentLinkExtension.GetPaymentLink(context.Prompt, context.UrlHelper);

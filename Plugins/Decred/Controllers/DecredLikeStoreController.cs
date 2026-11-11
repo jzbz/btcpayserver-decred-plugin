@@ -42,10 +42,20 @@ public class DecredLikeStoreController : Controller
 
     StoreData StoreData => HttpContext.GetStoreData();
 
+    // The route takes any crypto code, but only a chain this plugin registered
+    // may be read or configured through it: saving under another code would
+    // replace that payment method's own settings.
+    bool IsDecredLike(string cryptoCode) =>
+        _handlers.TryGetValue(PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode), out var handler) &&
+        handler is DecredLikePaymentMethodHandler;
+
     [HttpGet("")]
     public IActionResult GetStoreDecredLikePaymentMethod(string cryptoCode)
     {
         cryptoCode = cryptoCode.ToUpperInvariant();
+        if (!IsDecredLike(cryptoCode))
+            return NotFound();
+
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
         var storeBlob = StoreData.GetStoreBlob();
         var enabled = !storeBlob.IsExcluded(pmi);
@@ -53,18 +63,16 @@ public class DecredLikeStoreController : Controller
         var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, _handlers)
             ?? new DecredPaymentPromptDetails();
 
-        var summary = _rpcProvider.GetSummary(cryptoCode);
-
-        return View("Decred/GetStoreDecredLikePaymentMethod", new DecredStoreViewModel
+        var model = new DecredStoreViewModel
         {
             CryptoCode = cryptoCode,
             Enabled = enabled,
             AccountName = config.AccountName ?? "default",
-            InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold,
-            WalletAvailable = summary?.WalletAvailable ?? false,
-            Synced = summary?.Synced ?? false,
-            WalletHeight = summary?.WalletHeight ?? 0
-        });
+            InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold
+        };
+        PopulateWalletStatus(model);
+
+        return View("Decred/GetStoreDecredLikePaymentMethod", model);
     }
 
     [HttpPost("")]
@@ -73,6 +81,21 @@ public class DecredLikeStoreController : Controller
         DecredStoreViewModel model)
     {
         cryptoCode = cryptoCode.ToUpperInvariant();
+        if (!IsDecredLike(cryptoCode))
+            return NotFound();
+
+        // min="0" on the input is only a hint to the browser.
+        if (model.InvoiceSettledConfirmationThreshold < 0)
+            ModelState.AddModelError(nameof(model.InvoiceSettledConfirmationThreshold),
+                "The confirmation threshold cannot be negative.");
+
+        if (!ModelState.IsValid)
+        {
+            model.CryptoCode = cryptoCode;
+            PopulateWalletStatus(model);
+            return View("Decred/GetStoreDecredLikePaymentMethod", model);
+        }
+
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
 
         var storeBlob = StoreData.GetStoreBlob();
@@ -101,6 +124,9 @@ public class DecredLikeStoreController : Controller
     public async Task<IActionResult> WalletSend(string cryptoCode)
     {
         cryptoCode = cryptoCode.ToUpperInvariant();
+        if (!IsDecredLike(cryptoCode))
+            return NotFound();
+
         var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
         if (walletClient == null)
             return NotFound();
@@ -121,6 +147,9 @@ public class DecredLikeStoreController : Controller
     public async Task<IActionResult> WalletSend(string cryptoCode, DecredWalletSendViewModel model)
     {
         cryptoCode = cryptoCode.ToUpperInvariant();
+        if (!IsDecredLike(cryptoCode))
+            return NotFound();
+
         model.CryptoCode = cryptoCode;
         // The source account comes from the store configuration, never from the form.
         model.AccountName = GetConfiguredAccount(cryptoCode);
@@ -168,6 +197,13 @@ public class DecredLikeStoreController : Controller
             var txid = await walletClient.SendCommandAsync<string>(
                 "sendfrom", new object[] { model.AccountName, model.DestinationAddress, model.Amount });
 
+            // Without a transaction ID there is nothing to show that a send happened.
+            if (string.IsNullOrEmpty(txid))
+            {
+                ModelState.AddModelError(string.Empty, "Send failed: the wallet returned no transaction ID.");
+                return View("Decred/WalletSend", model);
+            }
+
             TempData[WellKnownTempData.SuccessMessage] = $"Transaction sent. TxID: {txid}";
             return RedirectToAction(nameof(WalletSend), new { cryptoCode });
         }
@@ -183,6 +219,14 @@ public class DecredLikeStoreController : Controller
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
         var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, _handlers);
         return string.IsNullOrWhiteSpace(config?.AccountName) ? "default" : config.AccountName;
+    }
+
+    void PopulateWalletStatus(DecredStoreViewModel model)
+    {
+        var summary = _rpcProvider.GetSummary(model.CryptoCode);
+        model.WalletAvailable = summary?.WalletAvailable ?? false;
+        model.Synced = summary?.Synced ?? false;
+        model.WalletHeight = summary?.WalletHeight ?? 0;
     }
 
     async Task PopulateBalance(JsonRpcClient walletClient, DecredWalletSendViewModel model)

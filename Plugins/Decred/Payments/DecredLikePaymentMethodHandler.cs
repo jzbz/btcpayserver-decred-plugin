@@ -39,6 +39,13 @@ public class DecredLikePaymentMethodHandler : IPaymentMethodHandler
             return Task.CompletedTask;
         }
 
+        // Rate lookups and lazily activated invoices build prompts that are never
+        // configured, and ConfigurePrompt rejects the invoice while the wallet is
+        // unavailable. Reserving an address in either case would burn one for
+        // nothing, and the rate lookup is open to anonymous callers.
+        if (!context.Prompt.Activated || !_rpcProvider.IsAvailable(_network.CryptoCode))
+            return Task.CompletedTask;
+
         var config = ParsePaymentMethodConfig(context.PaymentMethodConfig) as DecredPaymentPromptDetails
             ?? new DecredPaymentPromptDetails();
         var account = string.IsNullOrWhiteSpace(config.AccountName) ? "default" : config.AccountName;
@@ -59,6 +66,8 @@ public class DecredLikePaymentMethodHandler : IPaymentMethodHandler
             throw new PaymentMethodUnavailableException("Prompt not prepared");
 
         var address = await prepare.ReservedAddress;
+        if (string.IsNullOrEmpty(address))
+            throw new PaymentMethodUnavailableException("Wallet returned no address");
 
         // Store prompt details (account name + settlement threshold from config)
         var storeConfig = ParsePaymentMethodConfig(context.PaymentMethodConfig) as DecredPaymentPromptDetails

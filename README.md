@@ -59,7 +59,7 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
 If you are not using `btcpayserver-docker`, you need:
 
-- BTCPay Server >= 2.1.0 (tested against v2.4.7)
+- BTCPay Server >= 2.4.7 (the version the plugin is built against)
 - A running `dcrwallet` instance (SPV mode recommended: `dcrwallet --spv`)
 
 Set these environment variables on your BTCPay Server instance:

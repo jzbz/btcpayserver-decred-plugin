@@ -149,4 +149,28 @@ public static class DecredPluginTests
         Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Testnet]));
         Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Regtest]));
     }
+
+    [UnitTest]
+    public static void PluginManifest_MatchesAssemblyVersionAndDependency()
+    {
+        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Plugins", "Decred", "BTCPayServer.Plugins.Decred.json")))
+            dir = dir.Parent;
+        Assert.NotNull(dir, "Could not locate BTCPayServer.Plugins.Decred.json");
+
+        var pluginDir = Path.Combine(dir!.FullName, "Plugins", "Decred");
+        var manifest = Newtonsoft.Json.Linq.JObject.Parse(
+            File.ReadAllText(Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.json")));
+        var csproj = File.ReadAllText(Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.csproj"));
+        var plugin = new DecredPlugin();
+
+        Assert.Equal(plugin.Identifier, (string)manifest["Identifier"]);
+        Assert.Contains($"<Version>{(string)manifest["Version"]}</Version>", csproj,
+            "Manifest Version must match the csproj <Version>");
+
+        var dependency = plugin.Dependencies.Single(d => d.Identifier == "BTCPayServer");
+        var manifestDependency = manifest["Dependencies"]!.Single(d => (string)d["Identifier"] == "BTCPayServer");
+        Assert.Equal(dependency.Condition, (string)manifestDependency["Condition"],
+            "Manifest BTCPayServer dependency must match DecredPlugin.Dependencies");
+    }
 }

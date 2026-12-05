@@ -28,7 +28,9 @@ public class DecredPlugin : BaseBTCPayServerPlugin
 
     public override IBTCPayServerPlugin.PluginDependency[] Dependencies =>
     [
-        new() { Identifier = "BTCPayServer", Condition = ">=2.1.0" }
+        // Views use LayoutModel/SetLayoutModel (BTCPay 2.3.0+) and settings-section
+        // styling (2.4.2+); require the version the plugin is built against.
+        new() { Identifier = "BTCPayServer", Condition = ">=2.4.7" }
     ];
 
     public override void Execute(IServiceCollection services)

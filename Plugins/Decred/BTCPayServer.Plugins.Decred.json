@@ -1,13 +1,13 @@
 {
   "Identifier": "BTCPayServer.Plugins.Decred",
   "Name": "Decred",
-  "Version": "1.0.2",
+  "Version": "1.1.0",
   "Description": "This plugin extends BTCPay Server to enable users to receive payments via Decred.",
   "SystemPlugin": false,
   "Dependencies": [
     {
       "Identifier": "BTCPayServer",
-      "Condition": ">=2.1.0"
+      "Condition": ">=2.4.7"
     }
   ]
 }

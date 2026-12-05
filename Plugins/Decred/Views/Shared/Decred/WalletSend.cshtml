@@ -1,78 +1,107 @@
 @using System.Globalization
 @model BTCPayServer.Plugins.Decred.Controllers.DecredWalletSendViewModel
 @{
-    ViewData["Title"] = $"{Model.CryptoCode} Wallet - Send";
+    ViewData.SetLayoutModel(new LayoutModel($"Decred-Send-{Model.CryptoCode}", $"Send {Model.CryptoCode}")
+        .SetCategory(WellKnownCategories.ForWallet(Model.CryptoCode)));
+
+    var storeId = Context.GetRouteValue("storeId");
     var maxAmount = Model.SpendableBalance > 0
         ? Model.SpendableBalance.ToString(CultureInfo.InvariantCulture)
         : string.Empty;
 }
 
-<h2 class="mb-4">@ViewData["Title"]</h2>
+@section PageHeadContent {
+    <style>
+        .decred-tabular {
+            font-variant-numeric: tabular-nums;
+        }
+        .decred-balance-value {
+            font-size: 1.75rem;
+            font-weight: 600;
+            line-height: 1.2;
+        }
+    </style>
+}
 
-<div class="row">
-    <div class="col-xl-8">
-        <div class="card mb-4">
-            <div class="card-header">
-                <h5 class="card-title mb-0">Balance</h5>
+<form method="post" asp-antiforgery="true">
+    <div class="sticky-header align-items-start">
+        <div class="d-flex flex-column gap-1 flex-grow-1">
+            <div class="d-flex align-items-center gap-2">
+                <img src="~/decred.svg" alt="@Model.CryptoCode" width="28" height="28" class="rounded-circle flex-shrink-0" />
+                <h2 class="mb-0">Send @Model.CryptoCode</h2>
             </div>
-            <div class="card-body">
-                <div>
-                    <span class="fs-4" data-sensitive>@Model.SpendableBalance @Model.CryptoCode</span>
-                    <span class="text-muted ms-2">spendable in account '@Model.AccountName'</span>
+            <p class="text-secondary mb-0">Sending from wallet account '@Model.AccountName'</p>
+        </div>
+        <div class="d-flex align-items-center gap-2">
+            <a asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
+               asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+               class="btn btn-secondary d-inline-flex align-items-center gap-1">
+                <vc:icon symbol="back" />
+                <span>Settings</span>
+            </a>
+            <button id="page-primary" type="submit" class="btn btn-primary d-inline-flex align-items-center gap-1">
+                <vc:icon symbol="actions-send" />
+                <span>Send Transaction</span>
+            </button>
+        </div>
+    </div>
+
+    <partial name="_StatusMessage" />
+
+    <div class="row">
+        <div class="col-xxl-constrain col-xl-8">
+            @if (!ViewContext.ModelState.IsValid)
+            {
+                <div asp-validation-summary="ModelOnly" class="@(ViewContext.ModelState.ErrorCount.Equals(1) ? "no-marker" : "")"></div>
+            }
+
+            <h3 class="settings-section__heading">Balance</h3>
+            <div class="settings-section">
+                <div class="text-secondary small mb-1">Spendable in account '@Model.AccountName'</div>
+                <div class="decred-balance-value decred-tabular" data-sensitive>
+                    @Model.SpendableBalance <span class="fs-5 text-secondary fw-normal">@Model.CryptoCode</span>
                 </div>
-                @if (Model.TotalBalance != Model.SpendableBalance)
+                @if (Model.TotalBalance != Model.SpendableBalance || Model.UnconfirmedBalance != 0)
                 {
-                    <div class="text-muted mt-1" data-sensitive>
-                        @Model.TotalBalance @Model.CryptoCode total
+                    <div class="d-flex flex-wrap gap-3 text-secondary small mt-1 decred-tabular" data-sensitive>
+                        @if (Model.TotalBalance != Model.SpendableBalance)
+                        {
+                            <span>@Model.TotalBalance @Model.CryptoCode total</span>
+                        }
+                        @if (Model.UnconfirmedBalance != 0)
+                        {
+                            <span>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</span>
+                        }
                     </div>
                 }
-                @if (Model.UnconfirmedBalance != 0)
-                {
-                    <div class="text-muted mt-1" data-sensitive>
-                        @Model.UnconfirmedBalance @Model.CryptoCode unconfirmed
+            </div>
+
+            <h3 class="settings-section__heading">Transaction Details</h3>
+            <div class="settings-section">
+                <div class="form-group">
+                    <label asp-for="DestinationAddress" class="form-label">Destination Address</label>
+                    <input asp-for="DestinationAddress" class="form-control font-monospace" placeholder="Ds..." autocomplete="off" />
+                    <span asp-validation-for="DestinationAddress" class="text-danger"></span>
+                </div>
+
+                <div class="form-group mb-0">
+                    <label asp-for="Amount" class="form-label">Amount (@Model.CryptoCode)</label>
+                    <div class="input-group">
+                        <input asp-for="Amount" type="number" class="form-control decred-tabular"
+                               step="any" min="0.00000001" placeholder="0.00" />
+                        <button type="button" id="DecredUseMaxBtn" class="btn btn-secondary"
+                                data-max-amount="@maxAmount"
+                                disabled="@(Model.SpendableBalance <= 0)">Max</button>
                     </div>
-                }
+                    <span asp-validation-for="Amount" class="text-danger"></span>
+                    <div class="form-text">
+                        Fills the full spendable balance; leave room for the network fee if the transaction fails with insufficient funds.
+                    </div>
+                </div>
             </div>
         </div>
-
-        <form method="post" asp-antiforgery="true">
-            <div class="card">
-                <div class="card-header">
-                    <h5 class="card-title mb-0">Send</h5>
-                </div>
-                <div class="card-body">
-                    @Html.ValidationSummary(true, null, new { @class = "text-danger" })
-
-                    <div class="form-group mb-3">
-                        <label asp-for="DestinationAddress" class="form-label">Destination Address</label>
-                        <input asp-for="DestinationAddress" class="form-control" placeholder="Ds..." />
-                        <span asp-validation-for="DestinationAddress" class="text-danger"></span>
-                    </div>
-
-                    <div class="form-group mb-3">
-                        <label asp-for="Amount" class="form-label">Amount (@Model.CryptoCode)</label>
-                        <div class="input-group">
-                            <input asp-for="Amount" type="number" class="form-control" step="any" min="0.00000001" placeholder="0.00" />
-                            <button type="button" id="DecredUseMaxBtn" class="btn btn-secondary"
-                                    data-max-amount="@maxAmount"
-                                    disabled="@(Model.SpendableBalance <= 0)">Max</button>
-                        </div>
-                        <span asp-validation-for="Amount" class="text-danger"></span>
-                        <span class="text-muted small d-block mt-1">
-                            Fills the full spendable balance; leave room for the network fee if the transaction fails with insufficient funds.
-                        </span>
-                    </div>
-                </div>
-                <div class="card-footer">
-                    <button type="submit" class="btn btn-primary">Send Transaction</button>
-                    <a asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
-                       asp-route-storeId="@Context.GetRouteValue("storeId")" asp-route-cryptoCode="@Model.CryptoCode"
-                       class="btn btn-secondary ms-2">Back to Settings</a>
-                </div>
-            </div>
-        </form>
     </div>
-</div>
+</form>
 
 @section PageFootContent {
     <script>

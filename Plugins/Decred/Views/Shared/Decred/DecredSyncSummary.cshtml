@@ -1,28 +1,52 @@
 @using System
+@using System.Globalization
 @using BTCPayServer.Plugins.Decred.Services
 @inject DecredRpcProvider RpcProvider
 
 @foreach (var cryptoCode in RpcProvider.GetCryptoCodes())
 {
     var summary = RpcProvider.GetSummary(cryptoCode);
-    <div class="d-flex align-items-center gap-2">
-        <span class="badge @(summary is { WalletAvailable: true, Synced: true } ? "bg-success" : "bg-warning")">
-            @cryptoCode
-        </span>
-        @if (summary == null || !summary.WalletAvailable)
+    var status = summary switch
+    {
+        null or { WalletAvailable: false } => "disabled",
+        { Synced: true } => "enabled",
+        _ => "pending"
+    };
+
+    <h5 class="d-flex align-items-center fw-semibold">
+        <span class="me-2 btcpay-status btcpay-status--@status"></span>
+        <span>Decred (@cryptoCode)</span>
+    </h5>
+    @if (summary == null || !summary.WalletAvailable)
+    {
+        <ul>
+            <li>The wallet is offline</li>
+        </ul>
+    }
+    else if (!summary.Synced)
+    {
+        <ul>
+            <li>Wallet height: @summary.WalletHeight</li>
+            <li>Synchronizing with the Decred network...</li>
+        </ul>
+        @if (summary.HeadersFetchProgress.HasValue)
         {
-            <span class="text-danger">Wallet unavailable</span>
+            var percent = Math.Clamp(summary.HeadersFetchProgress.Value * 100f, 0f, 100f);
+            var widthPct = percent.ToString("0.0", CultureInfo.InvariantCulture);
+            <div class="progress mb-3">
+                <div class="progress-bar" role="progressbar"
+                     aria-valuenow="@((int)Math.Round(percent))"
+                     aria-valuemin="0" aria-valuemax="100"
+                     style="width:@(widthPct)%">
+                    @(percent.ToString("0.0", CultureInfo.InvariantCulture))%
+                </div>
+            </div>
         }
-        else if (!summary.Synced)
-        {
-            var progress = summary.HeadersFetchProgress.HasValue
-                ? $" ({Math.Clamp(summary.HeadersFetchProgress.Value * 100f, 0f, 100f):0.0}%)"
-                : "";
-            <span class="text-warning">Syncing... @summary.WalletHeight@progress</span>
-        }
-        else
-        {
-            <span class="text-success">Synced at @summary.WalletHeight</span>
-        }
-    </div>
+    }
+    else
+    {
+        <ul>
+            <li>The wallet is synchronized (Height: @summary.WalletHeight)</li>
+        </ul>
+    }
 }

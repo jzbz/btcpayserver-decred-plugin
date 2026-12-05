@@ -40,10 +40,12 @@ public static class StoreWalletsNavTests
         var httpGet = action.GetCustomAttribute<HttpGetAttribute>();
         Assert.NotNull(httpGet);
 
-        // Verify sidebar nav checks configuration, active state, and enabled status dot.
+        // Verify sidebar nav checks configuration, active state, status dot, and admin Send sub-item.
         Assert.Contains("DecredLikeConfigurationItems.ContainsKey(\"DCR\")", viewContent);
         Assert.Contains("btcpay-status--", viewContent);
-        Assert.Contains("isActive ? \"active\" : \"\"", viewContent);
+        Assert.Contains("isSettingsActive ? \"active\" : \"\"", viewContent);
+        Assert.Contains("isSendActive ? \"active\" : \"\"", viewContent);
+        Assert.Contains("nav-item-sub", viewContent);
     }
 
     [UnitTest]
@@ -59,5 +61,33 @@ public static class StoreWalletsNavTests
         Assert.Contains("Model.Payments", content);
         Assert.Contains("Replaced", content);
         Assert.Contains("vc:truncate-center", content);
+    }
+
+    [UnitTest]
+    public static void SettingsSendAndSyncViews_UseNativeBtcPayV2Components()
+    {
+        var viewsDir = Path.GetDirectoryName(FindViewPath())!;
+        var pluginDir = Path.GetFullPath(Path.Combine(viewsDir, "..", "..", ".."));
+
+        var settings = File.ReadAllText(Path.Combine(viewsDir, "GetStoreDecredLikePaymentMethod.cshtml"));
+        Assert.Contains("<partial name=\"_StatusMessage\" />", settings);
+        Assert.Contains("sticky-header", settings);
+        Assert.Contains("settings-section", settings);
+        Assert.Contains("btcpay-toggle", settings);
+        Assert.Contains("vc:qr-code", settings);
+        Assert.Contains("ToBrowserDate()", settings);
+
+        var send = File.ReadAllText(Path.Combine(viewsDir, "WalletSend.cshtml"));
+        Assert.Contains("<partial name=\"_StatusMessage\" />", send);
+        Assert.Contains("sticky-header", send);
+        Assert.Contains("settings-section", send);
+        Assert.Contains("DecredUseMaxBtn", send);
+
+        var sync = File.ReadAllText(Path.Combine(viewsDir, "DecredSyncSummary.cshtml"));
+        Assert.Contains("btcpay-status--", sync);
+        Assert.Contains("progress-bar", sync);
+
+        var svg = File.ReadAllText(Path.Combine(pluginDir, "decred.svg"));
+        Assert.Contains("<circle ", svg);
     }
 }

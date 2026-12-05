@@ -1,25 +1,53 @@
 @using System
+@using BTCPayServer.Client
 @using BTCPayServer.Data
 @using BTCPayServer.Payments
+@using Microsoft.AspNetCore.Authorization
 @model BTCPayServer.Components.MainNav.MainNavViewModel
 @inject DecredLikeConfiguration DecredConfig
+@inject DecredRpcProvider RpcProvider
+@inject IAuthorizationService AuthorizationService
 
 @if (Model.Store != null && DecredConfig.DecredLikeConfigurationItems.ContainsKey("DCR"))
 {
     var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
     var enabled = !Model.Store.GetStoreBlob().IsExcluded(pmi);
-    var isActive = ViewContext.RouteData.Values.TryGetValue("Controller", out var controller) &&
-                   controller != null &&
-                   string.Equals(controller.ToString(), "DecredLikeStore", StringComparison.OrdinalIgnoreCase) &&
-                   ViewContext.RouteData.Values.TryGetValue("cryptoCode", out var cryptoCode) &&
-                   string.Equals(cryptoCode?.ToString(), "DCR", StringComparison.OrdinalIgnoreCase);
+    var summary = RpcProvider.GetSummary("DCR");
+    var status = enabled
+        ? (summary is { WalletAvailable: true } ? "enabled" : "disabled")
+        : "pending";
+
+    var isDecredSection = ViewContext.RouteData.Values.TryGetValue("Controller", out var controller) &&
+                          controller != null &&
+                          string.Equals(controller.ToString(), "DecredLikeStore", StringComparison.OrdinalIgnoreCase) &&
+                          ViewContext.RouteData.Values.TryGetValue("cryptoCode", out var cryptoCode) &&
+                          string.Equals(cryptoCode?.ToString(), "DCR", StringComparison.OrdinalIgnoreCase);
+
+    var currentAction = ViewContext.RouteData.Values.TryGetValue("Action", out var action)
+        ? action?.ToString()
+        : null;
+    var isSendActive = isDecredSection &&
+                       string.Equals(currentAction, nameof(DecredLikeStoreController.WalletSend), StringComparison.OrdinalIgnoreCase);
+    var isSettingsActive = isDecredSection && !isSendActive;
+    var isServerAdmin = isDecredSection &&
+                        (await AuthorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
 
     <li class="nav-item">
-        <a class="nav-link @(isActive ? "active" : "")"
+        <a class="nav-link @(isSettingsActive ? "active" : "")"
            asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
            asp-route-storeId="@Model.Store.Id" asp-route-cryptoCode="DCR">
-            <span class="me-2 btcpay-status btcpay-status--@(enabled ? "enabled" : "pending")"></span>
+            <span class="me-2 btcpay-status btcpay-status--@status"></span>
             <span>Decred</span>
         </a>
     </li>
+    @if (isDecredSection && isServerAdmin)
+    {
+        <li class="nav-item nav-item-sub">
+            <a class="nav-link @(isSendActive ? "active" : "")"
+               asp-controller="DecredLikeStore" asp-action="WalletSend"
+               asp-route-storeId="@Model.Store.Id" asp-route-cryptoCode="DCR">
+                <span>Send</span>
+            </a>
+        </li>
+    }
 }

@@ -232,6 +232,15 @@ public class DecredLikeStoreController : Controller
             ModelState.AddModelError(string.Empty, $"Send failed: {ex.Message}");
             return View("Decred/WalletSend", model);
         }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Transport error sending {CryptoCode} from account {AccountName}",
+                cryptoCode, model.AccountName);
+            ModelState.AddModelError(string.Empty,
+                "Could not confirm whether the transaction was broadcast due to a wallet communication error. " +
+                "Check the wallet balance and recent transactions before retrying.");
+            return View("Decred/WalletSend", model);
+        }
     }
 
     string GetConfiguredAccount(string cryptoCode)

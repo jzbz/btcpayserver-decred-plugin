@@ -46,11 +46,25 @@ public static class DecredStoreControllerTests
         public System.Net.Http.HttpClient CreateClient(string name) => new();
     }
 
+    sealed class FixedHttpClientFactory(System.Net.Http.HttpClient client) : System.Net.Http.IHttpClientFactory
+    {
+        public System.Net.Http.HttpClient CreateClient(string name) => client;
+    }
+
     static (DecredLikeStoreController Controller, StoreData Store, PaymentMethodHandlerDictionary Handlers) CreateController(
-        bool isServerAdmin, string initialAccount)
+        bool isServerAdmin, string initialAccount, System.Net.Http.HttpMessageHandler rpcHandler = null)
     {
         var config = new DecredLikeConfiguration();
-        var rpcProvider = new DecredRpcProvider(config, new EmptyHttpClientFactory(), NullLogger<DecredRpcProvider>.Instance);
+        System.Net.Http.IHttpClientFactory httpFactory = new EmptyHttpClientFactory();
+        if (rpcHandler != null)
+        {
+            config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+            {
+                WalletRpcUri = new Uri("https://127.0.0.1:9110")
+            };
+            httpFactory = new FixedHttpClientFactory(new System.Net.Http.HttpClient(rpcHandler));
+        }
+        var rpcProvider = new DecredRpcProvider(config, httpFactory, NullLogger<DecredRpcProvider>.Instance);
         var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
         var handler = new DecredLikePaymentMethodHandler(network, rpcProvider);
         var handlers = new PaymentMethodHandlerDictionary([handler]);
@@ -133,5 +147,59 @@ public static class DecredStoreControllerTests
         var saved = store.GetPaymentMethodConfig<DecredPaymentPromptDetails>(DcrPmi, handlers);
         Assert.NotNull(saved);
         Assert.Equal("store-b", saved.AccountName);
+    }
+
+    static StubHttpMessageHandler CreateSendFailureHandler(Func<Exception> sendFromException)
+    {
+        return new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "getbalance")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"balances":[{"accountname":"default","spendable":10.0,"total":10.0,"unconfirmed":0.0}],"totalspendable":10.0,"cumulativetotal":10.0,"totalunconfirmed":0.0},"error":null}""");
+            if (method == "validateaddress")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"isvalid":true,"address":"DsValidDest","ismine":false},"error":null}""");
+            if (method == "sendfrom")
+                throw sendFromException();
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+    }
+
+    [UnitTest]
+    public static async Task WalletSend_TimeoutOnSendFrom_ReturnsViewWithModelError()
+    {
+        var handler = CreateSendFailureHandler(() => new TaskCanceledException("The request timed out."));
+        var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "default", rpcHandler: handler);
+
+        var result = await controller.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 1.0m
+        });
+
+        Assert.True(result is ViewResult, "Timeout on sendfrom must return ViewResult with ModelState error");
+        Assert.False(controller.ModelState.IsValid);
+        var error = controller.ModelState[string.Empty]?.Errors[0].ErrorMessage;
+        Assert.Contains("before retrying", error);
+    }
+
+    [UnitTest]
+    public static async Task WalletSend_HttpRequestExceptionOnSendFrom_ReturnsViewWithModelError()
+    {
+        var handler = CreateSendFailureHandler(() => new System.Net.Http.HttpRequestException("Connection reset"));
+        var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "default", rpcHandler: handler);
+
+        var result = await controller.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 1.0m
+        });
+
+        Assert.True(result is ViewResult, "HttpRequestException on sendfrom must return ViewResult with ModelState error");
+        Assert.False(controller.ModelState.IsValid);
+        var error = controller.ModelState[string.Empty]?.Errors[0].ErrorMessage;
+        Assert.Contains("before retrying", error);
     }
 }

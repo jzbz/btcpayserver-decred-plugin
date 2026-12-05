@@ -100,10 +100,10 @@ dcrctl-wallet rescanwallet
 
 ## Docker image
 
-The Docker image (`docker/Dockerfile`, based on `debian:trixie-slim`) packages `dcrwallet` and `dcrctl` from official Decred releases (`2.1.7`), verifying both the release manifest PGP signature (`docker/decred-release-key.asc`) and SHA-256 checksums before extracting binaries.
+The Docker image (`Dockerfile.decred`, based on `debian:trixie-slim`) packages `dcrwallet` and `dcrctl` from official Decred releases (`2.1.7`), verifying both the release manifest PGP signature (`decred-release-key.asc`) and SHA-256 checksums before extracting binaries.
 
-- `docker/docker-entrypoint.sh` writes runtime RPC credentials and wallet unlock settings to a `0600` config file instead of passing secrets via command-line arguments.
-- `docker-fragment/` contains the Compose fragments for `btcpayserver-docker` (`decred.yml` and `opt-decred-expose.yml`).
+- `docker-entrypoint.sh` writes runtime RPC credentials and wallet unlock settings to a `0600` config file instead of passing secrets via command-line arguments.
+- `docker-fragment/` contains the Compose fragments and crypto definition entry for `btcpayserver-docker` (`decred.yml`, `opt-decred-expose.yml`, and `crypto-definitions-entry.json`).
 
 ## Development
 

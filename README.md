@@ -55,7 +55,7 @@ Set these environment variables on your BTCPay Server instance:
 
 | Variable | Description | Example |
 |---|---|---|
-| `BTCPAY_DCR_WALLET_URI` | dcrwallet RPC endpoint | `http://dcrwallet:9110` |
+| `BTCPAY_DCR_WALLET_URI` | dcrwallet RPC endpoint | `https://dcrwallet:9110` |
 | `BTCPAY_DCR_RPC_USERNAME` | RPC username | `btcpay` |
 | `BTCPAY_DCR_RPC_PASSWORD` | RPC password | `btcpay` |
 | `BTCPAY_DCR_RPC_CERT` | Optional path to dcrwallet's `rpc.cert`; when set, the RPC TLS certificate is pinned to it (otherwise any certificate is accepted) | `/etc/dcrwallet/rpc.cert` |

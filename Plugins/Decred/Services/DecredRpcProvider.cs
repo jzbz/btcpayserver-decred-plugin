@@ -56,54 +56,69 @@ public class DecredRpcProvider
 
     public async Task UpdateSummary(string cryptoCode, CancellationToken cancellationToken = default)
     {
-        if (!_summaries.TryGetValue(cryptoCode, out var summary))
-        {
-            summary = new DecredLikeSummary();
-            _summaries[cryptoCode] = summary;
-        }
+        _summaries.TryGetValue(cryptoCode, out var previous);
+        var previousAvailable = previous?.WalletAvailable ?? false;
 
-        var previousAvailable = summary.WalletAvailable;
-
+        DecredLikeSummary updated;
         try
         {
             var walletClient = GetWalletClient(cryptoCode);
             if (walletClient == null)
             {
-                summary.WalletAvailable = false;
+                _summaries[cryptoCode] = new DecredLikeSummary
+                {
+                    WalletAvailable = false,
+                    Synced = false,
+                    WalletHeight = previous?.WalletHeight ?? 0,
+                    UpdatedAt = previous?.UpdatedAt ?? default
+                };
                 return;
             }
 
             var walletInfo = await walletClient.SendCommandAsync<WalletGetInfoResponse>(
                 "getinfo", cancellationToken: cancellationToken);
-            summary.WalletHeight = walletInfo.Blocks;
-            summary.WalletAvailable = true;
-            summary.UpdatedAt = DateTimeOffset.UtcNow;
 
+            bool synced;
             try
             {
                 // dcrwallet reports its own sync state; trust it rather than
                 // inferring from the block height.
                 var syncStatus = await walletClient.SendCommandAsync<SyncStatusResponse>(
                     "syncstatus", cancellationToken: cancellationToken);
-                summary.Synced = syncStatus.Synced;
+                synced = syncStatus.Synced;
             }
             catch (JsonRpcException)
             {
                 // Wallet does not support syncstatus; fall back to the crude check.
-                summary.Synced = walletInfo.Blocks > 0;
+                synced = walletInfo.Blocks > 0;
             }
+
+            updated = new DecredLikeSummary
+            {
+                WalletHeight = walletInfo.Blocks,
+                WalletAvailable = true,
+                Synced = synced,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
         }
         catch (Exception ex)
         {
-            summary.WalletAvailable = false;
-            summary.Synced = false;
+            updated = new DecredLikeSummary
+            {
+                WalletAvailable = false,
+                Synced = false,
+                WalletHeight = previous?.WalletHeight ?? 0,
+                UpdatedAt = previous?.UpdatedAt ?? default
+            };
             _logger.LogWarning(ex, "Failed to get wallet info for {CryptoCode}", cryptoCode);
         }
 
-        if (previousAvailable != summary.WalletAvailable)
+        _summaries[cryptoCode] = updated;
+
+        if (previousAvailable != updated.WalletAvailable)
         {
             _logger.LogInformation("{CryptoCode} wallet availability changed to {Available}",
-                cryptoCode, summary.WalletAvailable);
+                cryptoCode, updated.WalletAvailable);
         }
     }
 }

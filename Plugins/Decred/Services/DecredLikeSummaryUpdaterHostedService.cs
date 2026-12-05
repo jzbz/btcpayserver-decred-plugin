@@ -29,7 +29,8 @@ public class DecredLikeSummaryUpdaterHostedService : IHostedService, IDisposable
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        _cts = new CancellationTokenSource();
         _updateTask = UpdateLoop(_cts.Token);
         return Task.CompletedTask;
     }

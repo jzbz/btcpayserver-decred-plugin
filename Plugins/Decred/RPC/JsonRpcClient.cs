@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
@@ -50,11 +51,21 @@ public class JsonRpcClient
                 $"Non-JSON response from wallet (HTTP {(int)response.StatusCode}): {body}");
         }
 
-        if (responseJson["error"] != null && responseJson["error"].Type != JTokenType.Null)
+        var errorToken = responseJson["error"];
+        if (errorToken != null && errorToken.Type != JTokenType.Null)
         {
-            var errorMessage = responseJson["error"]["message"]?.ToString() ?? "Unknown RPC error";
-            var errorCode = responseJson["error"]["code"]?.Value<int>() ?? -1;
-            throw new JsonRpcException(errorCode, errorMessage);
+            if (errorToken is JObject errorObj)
+            {
+                var errorMessage = errorObj["message"]?.ToString() ?? "Unknown RPC error";
+                var codeToken = errorObj["code"];
+                var errorCode = codeToken != null &&
+                    int.TryParse(codeToken.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                    ? parsed
+                    : -1;
+                throw new JsonRpcException(errorCode, errorMessage);
+            }
+
+            throw new JsonRpcException(-1, errorToken.ToString());
         }
 
         // dcrwallet answers 200 even for JSON-RPC errors, so a failure status

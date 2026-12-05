@@ -97,7 +97,7 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             var password = Environment.GetEnvironmentVariable(prefix + "RPC_PASSWORD");
             var certPath = Environment.GetEnvironmentVariable(prefix + "RPC_CERT");
 
-            if (walletUri == null)
+            if (string.IsNullOrWhiteSpace(walletUri))
                 return config;
 
             var uri = new Uri(walletUri);

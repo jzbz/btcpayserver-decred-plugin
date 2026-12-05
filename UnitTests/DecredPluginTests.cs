@@ -109,4 +109,18 @@ public static class DecredPluginTests
             Assert.Equal($"{user}:{pass}", decoded);
         });
     }
+
+    [UnitTest]
+    public static void Configure_EmptyOrWhitespaceWalletUri_ReturnsEmptyConfig()
+    {
+        foreach (var emptyUri in new[] { "", "   " })
+        {
+            WithEnv(emptyUri, "btcpay", "btcpay", null, () =>
+            {
+                using var sp = BuildPluginServices();
+                var config = sp.GetRequiredService<DecredLikeConfiguration>();
+                Assert.Equal(0, config.DecredLikeConfigurationItems.Count);
+            });
+        }
+    }
 }

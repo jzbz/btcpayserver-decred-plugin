@@ -90,9 +90,10 @@ public class DecredListener : EventHostedServiceBase
         if (monitored.Count == 0) return;
 
         ILookup<string, ListTransactionsEntry> received;
+        bool isComplete;
         try
         {
-            received = await GetReceivedByAddress(walletClient,
+            (received, isComplete) = await GetReceivedByAddress(walletClient,
                 monitored.Select(m => m.Address).Distinct().ToArray(), cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -106,13 +107,28 @@ public class DecredListener : EventHostedServiceBase
         {
             try
             {
+                var seenTxIds = new HashSet<string>();
                 // One entry per output: sum outputs of the same transaction paying
                 // this address so the payment is not undercounted.
-                foreach (var group in received[address].GroupBy(t => t.TxId))
+                foreach (var group in received[address].Where(t => !string.IsNullOrEmpty(t.TxId)).GroupBy(t => t.TxId))
                 {
+                    seenTxIds.Add(group.Key);
                     var first = group.First();
                     await HandlePaymentData(cryptoCode, invoice, group.Key,
                         group.Sum(t => t.Amount), first.Confirmations, first.Time, cancellationToken);
+                }
+
+                // When listaddresstransactions returned the complete set of wallet
+                // transactions for this address, any previously accounted payment
+                // absent from the reply was evicted or double-spent.
+                if (isComplete)
+                {
+                    var evicted = FindEvictedPayments(invoice, Pmi, seenTxIds);
+                    if (evicted.Count > 0)
+                    {
+                        await _paymentService.UpdatePayments(evicted);
+                        EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
+                    }
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -125,8 +141,9 @@ public class DecredListener : EventHostedServiceBase
     // Fetches what the wallet received on the given addresses, keyed by address.
     // dcrwallet walks its whole transaction history for each
     // listaddresstransactions call, so all addresses go in one request rather
-    // than one request per invoice.
-    static async Task<ILookup<string, ListTransactionsEntry>> GetReceivedByAddress(
+    // than one request per invoice. Returns isComplete=true when the address-scoped
+    // call succeeded, and false when it fell back to the truncated listtransactions window.
+    internal static async Task<(ILookup<string, ListTransactionsEntry> Received, bool IsComplete)> GetReceivedByAddress(
         JsonRpcClient walletClient, string[] addresses, CancellationToken cancellationToken)
     {
         var received = new List<ListTransactionsEntry>();
@@ -145,6 +162,7 @@ public class DecredListener : EventHostedServiceBase
                 received.AddRange(txs.Where(t =>
                     t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
             }
+            return (received.ToLookup(t => t.Address), true);
         }
         catch (JsonRpcException)
         {
@@ -157,9 +175,26 @@ public class DecredListener : EventHostedServiceBase
             if (txs != null)
                 received.AddRange(txs.Where(t =>
                     t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
+            return (received.ToLookup(t => t.Address), false);
         }
+    }
 
-        return received.ToLookup(t => t.Address);
+    internal static List<PaymentEntity> FindEvictedPayments(
+        InvoiceEntity invoice, PaymentMethodId pmi, ISet<string> seenTxIds)
+    {
+        var evicted = new List<PaymentEntity>();
+        foreach (var payment in invoice.GetPayments(true))
+        {
+            if (payment.PaymentMethodId != pmi || payment.Details is not JObject details)
+                continue;
+            var txId = (string)details["transactionId"];
+            if (!string.IsNullOrEmpty(txId) && !seenTxIds.Contains(txId))
+            {
+                payment.Status = PaymentStatus.Unaccounted;
+                evicted.Add(payment);
+            }
+        }
+        return evicted;
     }
 
     async Task HandlePaymentData(string cryptoCode, InvoiceEntity invoice,
@@ -189,7 +224,7 @@ public class DecredListener : EventHostedServiceBase
         if (existing != null)
         {
             var existingData = existing.Details?.ToObject<DecredLikePaymentData>();
-            if (existingData != null && existingData.ConfirmationCount != confirmations)
+            if (existingData == null || existingData.ConfirmationCount != confirmations || existing.Status != status)
             {
                 existing.Status = status;
                 existing.Details = JToken.FromObject(paymentData);
@@ -198,6 +233,10 @@ public class DecredListener : EventHostedServiceBase
             }
             return;
         }
+
+        // Never record a conflicted/invalidated transaction as a new payment.
+        if (status == PaymentStatus.Unaccounted)
+            return;
 
         var newPayment = new PaymentData
         {
@@ -224,8 +263,11 @@ public class DecredListener : EventHostedServiceBase
             invoice.Id, amount, txId, confirmations);
     }
 
-    static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)
+    internal static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)
     {
+        if (confirmations < 0)
+            return PaymentStatus.Unaccounted;
+
         var promptDetails = prompt.Details?.ToObject<DecredPaymentPromptDetails>();
         var requiredConfirmations =
             DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, invoice.SpeedPolicy);

@@ -150,7 +150,7 @@ public class DecredPlugin : BaseBTCPayServerPlugin
                     !string.IsNullOrEmpty(item.Username))
                 {
                     var credentials = Convert.ToBase64String(
-                        Encoding.ASCII.GetBytes($"{item.Username}:{item.Password}"));
+                        Encoding.UTF8.GetBytes($"{item.Username}:{item.Password}"));
                     client.DefaultRequestHeaders.Authorization =
                         new AuthenticationHeaderValue("Basic", credentials);
                 }

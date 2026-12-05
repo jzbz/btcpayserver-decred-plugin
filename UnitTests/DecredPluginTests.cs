@@ -1,7 +1,9 @@
 using System;
 using System.IO;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using BTCPayServer.Plugins.Decred.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -88,5 +90,23 @@ public static class DecredPluginTests
         {
             File.Delete(certPath);
         }
+    }
+
+    [UnitTest]
+    public static void Configure_BasicAuthUsesUtf8ForNonAsciiCredentials()
+    {
+        const string user = "btcpay";
+        const string pass = "pässwörd-€";
+        WithEnv("https://127.0.0.1:9110", user, pass, null, () =>
+        {
+            using var sp = BuildPluginServices();
+            var factory = sp.GetRequiredService<IHttpClientFactory>();
+            var client = factory.CreateClient("DCRclient");
+            var header = client.DefaultRequestHeaders.Authorization;
+            Assert.NotNull(header);
+            Assert.Equal("Basic", header.Scheme);
+            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header.Parameter!));
+            Assert.Equal($"{user}:{pass}", decoded);
+        });
     }
 }

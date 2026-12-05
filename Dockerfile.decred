@@ -5,9 +5,9 @@
 #   docker run ghcr.io/<owner>/decred dcrwallet [args...]
 #   docker run ghcr.io/<owner>/decred dcrctl [args...]
 
-FROM debian:bookworm-slim AS builder
+FROM debian:trixie-slim AS builder
 
-ARG DECRED_VERSION=2.1.6
+ARG DECRED_VERSION=2.1.7
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
@@ -31,7 +31,7 @@ RUN TARBALL="decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}.tar.gz" && \
     tar -xzf "/tmp/${TARBALL}" -C /tmp && \
     mv "/tmp/decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}" /tmp/decred
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*

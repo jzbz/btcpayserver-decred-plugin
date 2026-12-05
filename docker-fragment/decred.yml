@@ -9,7 +9,7 @@ services:
   dcrwallet:
     restart: unless-stopped
     container_name: btcpayserver_dcrwallet
-    image: ${BTCPAY_DCR_IMAGE:-ghcr.io/decred/decred:2.1.6}
+    image: ${BTCPAY_DCR_IMAGE:-ghcr.io/decred/decred:2.1.7}
     environment:
       BTCPAY_DCR_WALLET_PASSPHRASE: ${BTCPAY_DCR_WALLET_PASSPHRASE}
       BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}

@@ -100,12 +100,19 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             if (walletUri == null)
                 return config;
 
+            var uri = new Uri(walletUri);
+            var rpcCert = LoadRpcCertificate(certPath);
+
+            if (rpcCert != null && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"BTCPAY_{cryptoCode}_RPC_CERT requires an https:// BTCPAY_{cryptoCode}_WALLET_URI (got '{uri.Scheme}://').");
+
             config.DecredLikeConfigurationItems[cryptoCode] = new DecredLikeConfigurationItem
             {
-                WalletRpcUri = new Uri(walletUri),
+                WalletRpcUri = uri,
                 Username = username,
                 Password = password,
-                RpcCertificate = LoadRpcCertificate(certPath)
+                RpcCertificate = rpcCert
             };
 
             return config;

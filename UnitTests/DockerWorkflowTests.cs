@@ -121,21 +121,23 @@ public static class DockerWorkflowTests
     [UnitTest]
     public static void DockerWorkflow_PinsAllActionsToCommitSha()
     {
-        var yamlPath = Path.Combine(FindRepoRoot(), ".github", "workflows", "docker.yml");
-        var lines = File.ReadAllLines(yamlPath);
+        var root = FindRepoRoot();
         var usesRegex = new Regex(@"^\s*uses:\s*([^@\s]+)@([0-9a-f]{40})(\s+#.*)?$");
         int usesCount = 0;
 
-        foreach (var line in lines)
+        foreach (var workflow in Directory.GetFiles(Path.Combine(root, ".github", "workflows"), "*.yml"))
         {
-            if (line.TrimStart().StartsWith("uses:", StringComparison.Ordinal))
+            foreach (var line in File.ReadAllLines(workflow))
             {
-                usesCount++;
-                Assert.True(usesRegex.IsMatch(line),
-                    $"GitHub Action must be pinned to a 40-char commit SHA: {line.Trim()}");
+                if (line.TrimStart().StartsWith("uses:", StringComparison.Ordinal))
+                {
+                    usesCount++;
+                    Assert.True(usesRegex.IsMatch(line),
+                        $"GitHub Action in {Path.GetFileName(workflow)} must be pinned to a 40-char commit SHA: {line.Trim()}");
+                }
             }
         }
 
-        Assert.True(usesCount >= 3, $"Expected at least 3 uses: entries, found {usesCount}");
+        Assert.True(usesCount >= 5, $"Expected at least 5 uses: entries across workflows, found {usesCount}");
     }
 }

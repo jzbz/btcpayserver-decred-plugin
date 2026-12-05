@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: nuget
+    directory: "/Plugins/Decred"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: nuget
+    directory: "/Tests"
+    schedule:
+      interval: weekly

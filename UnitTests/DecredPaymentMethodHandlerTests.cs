@@ -1,0 +1,108 @@
+using System;
+using System.Net.Http;
+using System.Threading.Tasks;
+using BTCPayServer.Data;
+using BTCPayServer.Logging;
+using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Decred.Configuration;
+using BTCPayServer.Plugins.Decred.Payments;
+using BTCPayServer.Plugins.Decred.Services;
+using BTCPayServer.Services.Invoices;
+using Microsoft.Extensions.Logging.Abstractions;
+using Newtonsoft.Json.Linq;
+
+namespace BTCPayServer.Plugins.Decred.UnitTests;
+
+public static class DecredPaymentMethodHandlerTests
+{
+    sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
+
+    static async Task<(DecredLikePaymentMethodHandler Handler, PaymentMethodContext Context, Func<int> GetNewAddressCalls)>
+        SetupAsync(bool makeAvailable, string accountName = "merchant")
+    {
+        int getNewAddressCalls = 0;
+        var httpHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var json = JObject.Parse(body);
+            var method = (string)json["method"];
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":100,"balance":0,"txfee":0},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            if (method == "getnewaddress")
+            {
+                getNewAddressCalls++;
+                Assert.Equal(accountName, (string)json["params"]![0]);
+                return StubHttpMessageHandler.JsonResponse("""{"result":"DsFreshAddress123","error":null}""");
+            }
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var config = new DecredLikeConfiguration();
+        config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://127.0.0.1:9110")
+        };
+        var rpcProvider = new DecredRpcProvider(
+            config,
+            new FixedHttpClientFactory(new HttpClient(httpHandler)),
+            NullLogger<DecredRpcProvider>.Instance);
+        if (makeAvailable)
+            await rpcProvider.UpdateSummary("DCR");
+
+        var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
+        var handler = new DecredLikePaymentMethodHandler(network, rpcProvider);
+        var store = new StoreData { Id = "store-1" };
+        var invoice = new InvoiceEntity { Id = "inv-1", Currency = "DCR" };
+        var pmConfig = JObject.FromObject(new DecredPaymentPromptDetails
+        {
+            AccountName = accountName,
+            InvoiceSettledConfirmationThreshold = 2
+        });
+        var context = new PaymentMethodContext(store, new StoreBlob(), pmConfig, handler, invoice, new InvoiceLogs(), null);
+        return (handler, context, () => getNewAddressCalls);
+    }
+
+    [UnitTest]
+    public static async Task BeforeFetchingRates_DoesNotReserveAddress()
+    {
+        var (handler, context, getCalls) = await SetupAsync(makeAvailable: true);
+        await handler.BeforeFetchingRates(context);
+
+        Assert.Equal("DCR", context.Prompt.Currency);
+        Assert.Equal(8, context.Prompt.Divisibility);
+        Assert.Equal(0, getCalls(), "BeforeFetchingRates must not call getnewaddress (criteria may still reject the invoice)");
+    }
+
+    [UnitTest]
+    public static async Task ConfigurePrompt_ReservesAddressAndPopulatesPromptDetails()
+    {
+        var (handler, context, getCalls) = await SetupAsync(makeAvailable: true, accountName: "merchant");
+        await handler.BeforeFetchingRates(context);
+        await handler.ConfigurePrompt(context);
+
+        Assert.Equal(1, getCalls());
+        Assert.Equal("DsFreshAddress123", context.Prompt.Destination);
+        Assert.True(context.TrackedDestinations.Contains("DsFreshAddress123"));
+        var details = handler.ParsePaymentPromptDetails(context.Prompt.Details) as DecredPaymentPromptDetails;
+        Assert.NotNull(details);
+        Assert.Equal("merchant", details.AccountName);
+        Assert.Equal(2, details.InvoiceSettledConfirmationThreshold);
+    }
+
+    [UnitTest]
+    public static async Task ConfigurePrompt_WhenWalletUnavailable_ThrowsWithoutCallingGetNewAddress()
+    {
+        var (handler, context, getCalls) = await SetupAsync(makeAvailable: false);
+        await handler.BeforeFetchingRates(context);
+
+        await Assert.ThrowsAsync<PaymentMethodUnavailableException>(() => handler.ConfigurePrompt(context));
+        Assert.Equal(0, getCalls());
+    }
+}

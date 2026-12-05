@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace BTCPayServer.Plugins.Decred.UnitTests;
 
@@ -115,5 +116,26 @@ public static class DockerWorkflowTests
         var (injCode, injOut) = RunBashSnippet(script, "2.1.6$(echo PWNED)", "2.1.6");
         Assert.True(injCode != 0, "Shell metacharacters in decred_version must be rejected");
         Assert.Equal("", injOut.Trim(), "Rejected input must not write GITHUB_OUTPUT");
+    }
+
+    [UnitTest]
+    public static void DockerWorkflow_PinsAllActionsToCommitSha()
+    {
+        var yamlPath = Path.Combine(FindRepoRoot(), ".github", "workflows", "docker.yml");
+        var lines = File.ReadAllLines(yamlPath);
+        var usesRegex = new Regex(@"^\s*uses:\s*([^@\s]+)@([0-9a-f]{40})(\s+#.*)?$");
+        int usesCount = 0;
+
+        foreach (var line in lines)
+        {
+            if (line.TrimStart().StartsWith("uses:", StringComparison.Ordinal))
+            {
+                usesCount++;
+                Assert.True(usesRegex.IsMatch(line),
+                    $"GitHub Action must be pinned to a 40-char commit SHA: {line.Trim()}");
+            }
+        }
+
+        Assert.True(usesCount >= 3, $"Expected at least 3 uses: entries, found {usesCount}");
     }
 }

@@ -252,7 +252,7 @@ public class DecredListener : EventHostedServiceBase
         if (payment != null)
         {
             // Notify BTCPayServer that a payment was received so it updates the invoice status
-            var updatedInvoice = await _invoiceRepository.GetInvoice(invoice.Id);
+            var updatedInvoice = payment.InvoiceEntity ?? await _invoiceRepository.GetInvoice(invoice.Id);
             EventAggregator.Publish(new InvoiceEvent(updatedInvoice, InvoiceEvent.ReceivedPayment)
                 { Payment = payment });
             EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));

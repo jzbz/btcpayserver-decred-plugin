@@ -10,13 +10,14 @@ services:
     restart: unless-stopped
     container_name: btcpayserver_dcrwallet
     image: ${BTCPAY_DCR_IMAGE:-ghcr.io/decred/decred:2.1.6}
+    environment:
+      BTCPAY_DCR_WALLET_PASSPHRASE: ${BTCPAY_DCR_WALLET_PASSPHRASE}
+      BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
+      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:-btcpay}
     command:
       - dcrwallet
       - --spv
-      - --username=btcpay
-      - --password=btcpay
       - --rpclisten=0.0.0.0:9110
-      - --pass=${BTCPAY_DCR_WALLET_PASSPHRASE}
       # Address generation ignores the gap limit (one address per invoice), so
       # raise it to keep all addresses discoverable on a restore from seed.
       - --gaplimit=200
@@ -28,8 +29,8 @@ services:
   btcpayserver:
     environment:
       BTCPAY_DCR_WALLET_URI: https://dcrwallet:9110
-      BTCPAY_DCR_RPC_USERNAME: btcpay
-      BTCPAY_DCR_RPC_PASSWORD: btcpay
+      BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
+      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:-btcpay}
 
 volumes:
   dcr_wallet:

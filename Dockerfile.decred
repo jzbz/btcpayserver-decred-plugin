@@ -38,7 +38,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 COPY --from=builder /tmp/decred/dcrwallet /usr/local/bin/
 COPY --from=builder /tmp/decred/dcrctl /usr/local/bin/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 VOLUME ["/root/.dcrwallet"]
 
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["dcrwallet"]

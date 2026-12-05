@@ -11,13 +11,25 @@ ARG DECRED_VERSION=2.1.6
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gpg gpgv && \
     rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL "https://github.com/decred/decred-binaries/releases/download/v${DECRED_VERSION}/decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}.tar.gz" \
-    -o /tmp/decred.tar.gz && \
-    tar -xzf /tmp/decred.tar.gz -C /tmp && \
-    mv /tmp/decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION} /tmp/decred
+COPY decred-release-key.asc /tmp/decred-release-key.asc
+
+RUN TARBALL="decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}.tar.gz" && \
+    MANIFEST="decred-v${DECRED_VERSION}-manifest.txt" && \
+    BASE_URL="https://github.com/decred/decred-binaries/releases/download/v${DECRED_VERSION}" && \
+    curl -fsSL "${BASE_URL}/${TARBALL}" -o "/tmp/${TARBALL}" && \
+    curl -fsSL "${BASE_URL}/${MANIFEST}" -o "/tmp/${MANIFEST}" && \
+    curl -fsSL "${BASE_URL}/${MANIFEST}.asc" -o "/tmp/${MANIFEST}.asc" && \
+    gpg --dearmor -o /tmp/decred-release-key.gpg /tmp/decred-release-key.asc && \
+    gpgv --keyring /tmp/decred-release-key.gpg "/tmp/${MANIFEST}.asc" "/tmp/${MANIFEST}" && \
+    cd /tmp && \
+    grep -E "^[0-9a-f]{64}  ${TARBALL}\$" "${MANIFEST}" > /tmp/expected.sha256 && \
+    test -s /tmp/expected.sha256 && \
+    sha256sum -c /tmp/expected.sha256 && \
+    tar -xzf "/tmp/${TARBALL}" -C /tmp && \
+    mv "/tmp/decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}" /tmp/decred
 
 FROM debian:bookworm-slim
 

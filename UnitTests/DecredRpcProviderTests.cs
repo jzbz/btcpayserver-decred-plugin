@@ -84,4 +84,53 @@ public static class DecredRpcProviderTests
         Assert.Equal(100L, before.WalletHeight,
             "Previously captured summary snapshot was mutated in-place instead of replaced");
     }
+
+    [UnitTest]
+    public static async Task UpdateSummary_SyncStatusNonMethodNotFoundError_MarksWalletUnavailable()
+    {
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":500,"balance":0,"txfee":0},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse("Service Unavailable", HttpStatusCode.ServiceUnavailable);
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var provider = CreateProvider(handler);
+        await provider.UpdateSummary("DCR");
+
+        Assert.False(provider.IsAvailable("DCR"),
+            "Transient HTTP 503 on syncstatus must not fall back to Blocks > 0 and mark wallet available");
+        var summary = provider.GetSummary("DCR");
+        Assert.NotNull(summary);
+        Assert.False(summary.WalletAvailable);
+        Assert.False(summary.Synced);
+    }
+
+    [UnitTest]
+    public static async Task UpdateSummary_SyncStatusMethodNotFound_FallsBackToBlocksGtZero()
+    {
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":500,"balance":0,"txfee":0},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":null,"error":{"code":-32601,"message":"Method not found"}}""");
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var provider = CreateProvider(handler);
+        await provider.UpdateSummary("DCR");
+
+        Assert.True(provider.IsAvailable("DCR"),
+            "Method-not-found (-32601) on syncstatus should fall back to Blocks > 0");
+    }
 }

@@ -87,7 +87,7 @@ public class DecredRpcProvider
                     "syncstatus", cancellationToken: cancellationToken);
                 synced = syncStatus.Synced;
             }
-            catch (JsonRpcException)
+            catch (JsonRpcException ex) when (ex.Code == -32601)
             {
                 // Wallet does not support syncstatus; fall back to the crude check.
                 synced = walletInfo.Blocks > 0;

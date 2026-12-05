@@ -1,6 +1,13 @@
+@using System
+@using System.Linq
+@using BTCPayServer.Payments
+@using BTCPayServer.Services
 @model BTCPayServer.Plugins.Decred.Controllers.DecredStoreViewModel
+@inject TransactionLinkProviders TransactionLinkProviders
 @{
     ViewData["Title"] = $"{Model.CryptoCode} Settings";
+    var storeId = Context.GetRouteValue("storeId");
+    var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(Model.CryptoCode);
 }
 
 <h2 class="mb-4">@ViewData["Title"]</h2>
@@ -19,11 +26,14 @@
                     <span class="badge bg-success">Available</span>
                     @if (Model.Synced)
                     {
-                        <span class="text-muted">Synced at block @Model.WalletHeight</span>
+                        <span class="text-muted ms-1">Synced at block @Model.WalletHeight</span>
                     }
                     else
                     {
-                        <span class="text-warning">Syncing...</span>
+                        var progress = Model.HeadersFetchProgress.HasValue
+                            ? $" ({Math.Clamp(Model.HeadersFetchProgress.Value * 100f, 0f, 100f):0.0}%)"
+                            : "";
+                        <span class="text-warning ms-1">Syncing... @Model.WalletHeight@progress</span>
                     }
                 }
                 else
@@ -41,16 +51,63 @@
                     <h5 class="card-title mb-0">Wallet</h5>
                 </div>
                 <div class="card-body">
-                    <a asp-controller="DecredLikeStore" asp-action="WalletSend"
-                       asp-route-storeId="@Context.GetRouteValue("storeId")" asp-route-cryptoCode="@Model.CryptoCode"
-                       class="btn btn-primary">Send</a>
+                    @if (Model.WalletAvailable)
+                    {
+                        <div class="mb-3">
+                            <span class="fs-4" data-sensitive>@Model.SpendableBalance @Model.CryptoCode</span>
+                            <span class="text-muted ms-2">spendable in account '@Model.AccountName'</span>
+                            @if (Model.TotalBalance != Model.SpendableBalance)
+                            {
+                                <div class="text-muted small" data-sensitive>@Model.TotalBalance @Model.CryptoCode total</div>
+                            }
+                            @if (Model.UnconfirmedBalance != 0)
+                            {
+                                <div class="text-muted small" data-sensitive>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</div>
+                            }
+                        </div>
+                    }
+
+                    <div class="d-flex flex-wrap gap-2">
+                        <a asp-controller="DecredLikeStore" asp-action="WalletSend"
+                           asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                           class="btn btn-primary">Send</a>
+                        <form method="post" asp-controller="DecredLikeStore" asp-action="GenerateReceiveAddress"
+                              asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                              asp-antiforgery="true">
+                            <button type="submit" class="btn btn-secondary">Receive</button>
+                        </form>
+                    </div>
+
+                    @if (!string.IsNullOrEmpty(Model.GeneratedReceiveAddress))
+                    {
+                        <div class="mt-3">
+                            <label for="DecredReceiveAddress" class="form-label">Receive Address (@Model.AccountName)</label>
+                            <div class="input-group">
+                                <input id="DecredReceiveAddress" type="text" class="form-control font-monospace" value="@Model.GeneratedReceiveAddress" readonly />
+                                <button type="button" class="btn btn-secondary" data-clipboard="@Model.GeneratedReceiveAddress" data-clipboard-confirm="Copied">Copy</button>
+                            </div>
+                        </div>
+                    }
+
+                    <hr class="my-3" />
+
+                    <form method="post" asp-controller="DecredLikeStore" asp-action="CreateAccount"
+                          asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                          asp-antiforgery="true">
+                        <label for="NewAccountName" class="form-label">Create Wallet Account</label>
+                        <div class="input-group">
+                            <input id="NewAccountName" name="newAccountName" type="text" class="form-control" placeholder="e.g. store-2" required />
+                            <button type="submit" class="btn btn-secondary">Create Account</button>
+                        </div>
+                        <span class="text-muted small">Creates a new account in the shared dcrwallet instance for per-store separation.</span>
+                    </form>
                 </div>
             </div>
         }
 
         @* Payment method settings *@
         <form method="post" asp-antiforgery="true">
-            <div class="card">
+            <div class="card mb-4">
                 <div class="card-header">
                     <h5 class="card-title mb-0">Payment Settings</h5>
                 </div>
@@ -64,7 +121,23 @@
                         <label asp-for="AccountName" class="form-label">Account Name</label>
                         @if (Model.IsServerAdmin)
                         {
-                            <input asp-for="AccountName" class="form-control" placeholder="default" />
+                            if (Model.AvailableAccounts.Count > 0)
+                            {
+                                <select asp-for="AccountName" class="form-select">
+                                    @if (!Model.AvailableAccounts.Any(a => a.Name == Model.AccountName))
+                                    {
+                                        <option value="@Model.AccountName">@Model.AccountName</option>
+                                    }
+                                    @foreach (var acct in Model.AvailableAccounts)
+                                    {
+                                        <option value="@acct.Name">@acct.Name (@acct.Spendable @Model.CryptoCode spendable)</option>
+                                    }
+                                </select>
+                            }
+                            else
+                            {
+                                <input asp-for="AccountName" class="form-control" placeholder="default" />
+                            }
                             <span class="text-muted small">The dcrwallet account to use for generating addresses.</span>
                         }
                         else
@@ -89,5 +162,47 @@
                 </div>
             </div>
         </form>
+
+        @* Recent account transactions (server admins only) *@
+        @if (Model.IsServerAdmin && Model.RecentTransactions.Count > 0)
+        {
+            <div class="card mb-4">
+                <div class="card-header">
+                    <h5 class="card-title mb-0">Recent Transactions (@Model.AccountName)</h5>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover mb-0">
+                        <thead>
+                        <tr>
+                            <th>Type</th>
+                            <th class="text-end">Amount</th>
+                            <th class="text-end">Confirmations</th>
+                            <th>Transaction</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        @foreach (var tx in Model.RecentTransactions)
+                        {
+                            var badgeClass = tx.Category switch
+                            {
+                                "receive" => "bg-success",
+                                "send" => "bg-danger",
+                                _ => "bg-secondary"
+                            };
+                            var txLink = TransactionLinkProviders.GetTransactionLink(pmi, tx.TxId);
+                            <tr>
+                                <td><span class="badge @badgeClass">@tx.Category</span></td>
+                                <td class="text-end text-nowrap" data-sensitive>@tx.Amount @Model.CryptoCode</td>
+                                <td class="text-end">@(tx.Confirmations < 0 ? "Conflicted" : tx.Confirmations.ToString())</td>
+                                <td>
+                                    <vc:truncate-center text="@tx.TxId" link="@txLink" classes="truncate-center-id" />
+                                </td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        }
     </div>
 </div>

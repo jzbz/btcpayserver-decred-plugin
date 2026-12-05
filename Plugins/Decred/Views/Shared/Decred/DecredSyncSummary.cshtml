@@ -1,3 +1,4 @@
+@using System
 @using BTCPayServer.Plugins.Decred.Services
 @inject DecredRpcProvider RpcProvider
 
@@ -14,7 +15,10 @@
         }
         else if (!summary.Synced)
         {
-            <span class="text-warning">Syncing... @summary.WalletHeight</span>
+            var progress = summary.HeadersFetchProgress.HasValue
+                ? $" ({Math.Clamp(summary.HeadersFetchProgress.Value * 100f, 0f, 100f):0.0}%)"
+                : "";
+            <span class="text-warning">Syncing... @summary.WalletHeight@progress</span>
         }
         else
         {

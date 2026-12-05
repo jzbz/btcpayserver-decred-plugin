@@ -1,6 +1,10 @@
+@using System.Globalization
 @model BTCPayServer.Plugins.Decred.Controllers.DecredWalletSendViewModel
 @{
     ViewData["Title"] = $"{Model.CryptoCode} Wallet - Send";
+    var maxAmount = Model.SpendableBalance > 0
+        ? Model.SpendableBalance.ToString(CultureInfo.InvariantCulture)
+        : string.Empty;
 }
 
 <h2 class="mb-4">@ViewData["Title"]</h2>
@@ -13,18 +17,18 @@
             </div>
             <div class="card-body">
                 <div>
-                    <span class="fs-4">@Model.SpendableBalance @Model.CryptoCode</span>
+                    <span class="fs-4" data-sensitive>@Model.SpendableBalance @Model.CryptoCode</span>
                     <span class="text-muted ms-2">spendable in account '@Model.AccountName'</span>
                 </div>
                 @if (Model.TotalBalance != Model.SpendableBalance)
                 {
-                    <div class="text-muted mt-1">
+                    <div class="text-muted mt-1" data-sensitive>
                         @Model.TotalBalance @Model.CryptoCode total
                     </div>
                 }
                 @if (Model.UnconfirmedBalance != 0)
                 {
-                    <div class="text-muted mt-1">
+                    <div class="text-muted mt-1" data-sensitive>
                         @Model.UnconfirmedBalance @Model.CryptoCode unconfirmed
                     </div>
                 }
@@ -47,8 +51,16 @@
 
                     <div class="form-group mb-3">
                         <label asp-for="Amount" class="form-label">Amount (@Model.CryptoCode)</label>
-                        <input asp-for="Amount" type="number" class="form-control" step="any" min="0.00000001" placeholder="0.00" />
+                        <div class="input-group">
+                            <input asp-for="Amount" type="number" class="form-control" step="any" min="0.00000001" placeholder="0.00" />
+                            <button type="button" id="DecredUseMaxBtn" class="btn btn-secondary"
+                                    data-max-amount="@maxAmount"
+                                    disabled="@(Model.SpendableBalance <= 0)">Max</button>
+                        </div>
                         <span asp-validation-for="Amount" class="text-danger"></span>
+                        <span class="text-muted small d-block mt-1">
+                            Fills the full spendable balance; leave room for the network fee if the transaction fails with insufficient funds.
+                        </span>
                     </div>
                 </div>
                 <div class="card-footer">
@@ -61,3 +73,20 @@
         </form>
     </div>
 </div>
+
+@section PageFootContent {
+    <script>
+        (function () {
+            const btn = document.getElementById('DecredUseMaxBtn');
+            const input = document.getElementById('Amount');
+            if (!btn || !input) return;
+            btn.addEventListener('click', function () {
+                const maxVal = btn.getAttribute('data-max-amount');
+                if (maxVal) {
+                    input.value = maxVal;
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+            });
+        })();
+    </script>
+}

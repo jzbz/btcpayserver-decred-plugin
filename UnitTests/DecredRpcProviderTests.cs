@@ -132,5 +132,33 @@ public static class DecredRpcProviderTests
 
         Assert.True(provider.IsAvailable("DCR"),
             "Method-not-found (-32601) on syncstatus should fall back to Blocks > 0");
+        Assert.Null(provider.GetSummary("DCR").HeadersFetchProgress);
+    }
+
+    [UnitTest]
+    public static async Task UpdateSummary_CapturesHeadersFetchProgressFromSyncStatus()
+    {
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":1234,"balance":0,"txfee":0},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":false,"initialblockdownload":true,"headersfetchprogress":0.425},"error":null}""");
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var provider = CreateProvider(handler);
+        await provider.UpdateSummary("DCR");
+
+        var summary = provider.GetSummary("DCR");
+        Assert.NotNull(summary);
+        Assert.True(summary.WalletAvailable);
+        Assert.False(summary.Synced);
+        Assert.Equal(1234L, summary.WalletHeight);
+        Assert.Equal(0.425f, summary.HeadersFetchProgress);
     }
 }

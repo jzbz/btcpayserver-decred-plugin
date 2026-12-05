@@ -79,6 +79,7 @@ public class DecredRpcProvider
                 "getinfo", cancellationToken: cancellationToken);
 
             bool synced;
+            float? headersFetchProgress = null;
             try
             {
                 // dcrwallet reports its own sync state; trust it rather than
@@ -86,6 +87,7 @@ public class DecredRpcProvider
                 var syncStatus = await walletClient.SendCommandAsync<SyncStatusResponse>(
                     "syncstatus", cancellationToken: cancellationToken);
                 synced = syncStatus.Synced;
+                headersFetchProgress = syncStatus.HeadersFetchProgress;
             }
             catch (JsonRpcException ex) when (ex.Code == -32601)
             {
@@ -98,6 +100,7 @@ public class DecredRpcProvider
                 WalletHeight = walletInfo.Blocks,
                 WalletAvailable = true,
                 Synced = synced,
+                HeadersFetchProgress = headersFetchProgress,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
         }
@@ -127,6 +130,7 @@ public class DecredLikeSummary
 {
     public bool Synced { get; set; }
     public long WalletHeight { get; set; }
+    public float? HeadersFetchProgress { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
     public bool WalletAvailable { get; set; }
 }

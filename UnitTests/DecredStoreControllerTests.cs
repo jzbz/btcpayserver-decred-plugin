@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Security.Claims;
 using System.Threading.Tasks;
+using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
 using BTCPayServer.Data;
 using BTCPayServer.Payments;
@@ -51,6 +54,18 @@ public static class DecredStoreControllerTests
         public System.Net.Http.HttpClient CreateClient(string name) => client;
     }
 
+    sealed class InMemoryTempDataProvider : ITempDataProvider
+    {
+        readonly Dictionary<string, object> _data = new();
+        public IDictionary<string, object> LoadTempData(HttpContext context) => new Dictionary<string, object>(_data);
+        public void SaveTempData(HttpContext context, IDictionary<string, object> values)
+        {
+            _data.Clear();
+            foreach (var kv in values)
+                _data[kv.Key] = kv.Value;
+        }
+    }
+
     static (DecredLikeStoreController Controller, StoreData Store, PaymentMethodHandlerDictionary Handlers) CreateController(
         bool isServerAdmin, string initialAccount, System.Net.Http.HttpMessageHandler rpcHandler = null)
     {
@@ -97,6 +112,7 @@ public static class DecredStoreControllerTests
         };
         httpContext.SetStoreData(store);
         controller.ControllerContext = new ControllerContext { HttpContext = httpContext };
+        controller.TempData = new TempDataDictionary(httpContext, new InMemoryTempDataProvider());
         return (controller, store, handlers);
     }
 
@@ -201,5 +217,136 @@ public static class DecredStoreControllerTests
         Assert.False(controller.ModelState.IsValid);
         var error = controller.ModelState[string.Empty]?.Errors[0].ErrorMessage;
         Assert.Contains("before retrying", error);
+    }
+
+    [UnitTest]
+    public static async Task GetStoreSettings_ServerAdminPopulatesAccountsBalanceAndRecentTransactions()
+    {
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var parsed = JObject.Parse(body);
+            var method = (string)parsed["method"];
+            if (method == "getbalance")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"balances":[{"accountname":"default","spendable":1.5,"total":2.0,"unconfirmed":0.5},{"accountname":"store-a","spendable":12.25,"total":14.75,"unconfirmed":2.5}],"totalspendable":13.75,"cumulativetotal":16.75,"totalunconfirmed":3.0},"error":null}""");
+            if (method == "listtransactions")
+            {
+                var parms = (JArray)parsed["params"];
+                Assert.Equal("store-a", (string)parms[0]);
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":[{"account":"store-a","address":"DsAddr1","amount":1.25,"category":"receive","confirmations":6,"time":1700000100,"txid":"tx_older"},{"account":"store-a","address":"DsAddr2","amount":-0.5,"category":"send","confirmations":2,"time":1700000200,"txid":"tx_newer"}],"error":null}""");
+            }
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "store-a", rpcHandler: handler);
+        controller.TempData["DecredReceiveAddress"] = "DsReceiveAddr123";
+
+        var result = await controller.GetStoreDecredLikePaymentMethod("DCR");
+        var view = result as ViewResult;
+        Assert.NotNull(view);
+        var model = view.Model as DecredStoreViewModel;
+        Assert.NotNull(model);
+
+        Assert.Equal(2, model.AvailableAccounts.Count);
+        Assert.Equal(12.25m, model.SpendableBalance);
+        Assert.Equal(14.75m, model.TotalBalance);
+        Assert.Equal(2.5m, model.UnconfirmedBalance);
+        Assert.Equal("DsReceiveAddr123", model.GeneratedReceiveAddress);
+        Assert.Equal(2, model.RecentTransactions.Count);
+        Assert.Equal("tx_newer", model.RecentTransactions[0].TxId);
+        Assert.Equal("tx_older", model.RecentTransactions[1].TxId);
+    }
+
+    [UnitTest]
+    public static async Task GetStoreSettings_NonAdminDoesNotQuerySharedWalletAccountsOrTransactions()
+    {
+        var rpcCalls = new List<string>();
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            rpcCalls.Add((string)JObject.Parse(body)["method"]);
+            throw new InvalidOperationException("Non-admin settings view must not call wallet RPCs");
+        });
+
+        var (controller, _, _) = CreateController(isServerAdmin: false, initialAccount: "store-a", rpcHandler: handler);
+
+        var result = await controller.GetStoreDecredLikePaymentMethod("DCR");
+        var view = result as ViewResult;
+        Assert.NotNull(view);
+        var model = view.Model as DecredStoreViewModel;
+        Assert.NotNull(model);
+
+        Assert.Equal(0, rpcCalls.Count);
+        Assert.Equal(0, model.AvailableAccounts.Count);
+        Assert.Equal(0, model.RecentTransactions.Count);
+    }
+
+    [UnitTest]
+    public static async Task CreateAccount_ServerAdminCallsCreateNewAccountRpc()
+    {
+        string createdAccount = null;
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var parsed = JObject.Parse(body);
+            Assert.Equal("createnewaccount", (string)parsed["method"]);
+            createdAccount = (string)((JArray)parsed["params"])[0];
+            return StubHttpMessageHandler.JsonResponse("""{"result":null,"error":null}""");
+        });
+
+        var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "default", rpcHandler: handler);
+
+        var blankResult = await controller.CreateAccount("DCR", "   ");
+        Assert.True(blankResult is RedirectToActionResult);
+        Assert.Null(createdAccount);
+        Assert.Contains("required", controller.TempData[WellKnownTempData.ErrorMessage] as string);
+
+        var result = await controller.CreateAccount("DCR", "  merchant-b  ");
+        Assert.True(result is RedirectToActionResult);
+        Assert.Equal("merchant-b", createdAccount);
+        Assert.Contains("merchant-b", controller.TempData[WellKnownTempData.SuccessMessage] as string);
+    }
+
+    [UnitTest]
+    public static async Task GenerateReceiveAddress_ServerAdminStoresAddressInTempData()
+    {
+        string requestedAccount = null;
+        string gapPolicy = null;
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var parsed = JObject.Parse(body);
+            Assert.Equal("getnewaddress", (string)parsed["method"]);
+            var parms = (JArray)parsed["params"];
+            requestedAccount = (string)parms[0];
+            gapPolicy = (string)parms[1];
+            return StubHttpMessageHandler.JsonResponse("""{"result":"DsNewReceiveAddr99","error":null}""");
+        });
+
+        var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "store-a", rpcHandler: handler);
+
+        var result = await controller.GenerateReceiveAddress("DCR");
+        Assert.True(result is RedirectToActionResult);
+        Assert.Equal("store-a", requestedAccount);
+        Assert.Equal("ignore", gapPolicy);
+        Assert.Equal("DsNewReceiveAddr99", controller.TempData["DecredReceiveAddress"] as string);
+        Assert.Contains("store-a", controller.TempData[WellKnownTempData.SuccessMessage] as string);
+    }
+
+    [UnitTest]
+    public static void AdminWalletActions_RequireServerAdminAndAntiForgery()
+    {
+        foreach (var actionName in new[] { nameof(DecredLikeStoreController.CreateAccount), nameof(DecredLikeStoreController.GenerateReceiveAddress) })
+        {
+            var method = typeof(DecredLikeStoreController).GetMethod(actionName);
+            Assert.NotNull(method, $"Missing action {actionName}");
+            Assert.True(method.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>() != null,
+                $"{actionName} must require ValidateAntiForgeryToken");
+            var auth = method.GetCustomAttributes<AuthorizeAttribute>()
+                .FirstOrDefault(a => a.Policy == Policies.CanModifyServerSettings);
+            Assert.NotNull(auth, $"{actionName} must require Policies.CanModifyServerSettings");
+        }
     }
 }

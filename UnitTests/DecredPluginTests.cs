@@ -1,11 +1,16 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Decred.Configuration;
+using BTCPayServer.Services;
 using Microsoft.Extensions.DependencyInjection;
+using NBitcoin;
 
 namespace BTCPayServer.Plugins.Decred.UnitTests;
 
@@ -122,5 +127,26 @@ public static class DecredPluginTests
                 Assert.Equal(0, config.DecredLikeConfigurationItems.Count);
             });
         }
+    }
+
+    [UnitTest]
+    public static void Execute_RegistersDefaultPrettyNameAndNetworkAwareExplorerLink()
+    {
+        var services = new ServiceCollection();
+        new DecredPlugin().Execute(services);
+        using var sp = services.BuildServiceProvider();
+
+        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
+        var prettyNames = sp.GetServices<PrettyNameProvider.UntranslatedPrettyName>().ToList();
+        Assert.True(prettyNames.Any(p => p.PaymentMethodId == pmi && p.Text == "Decred"),
+            "DecredPlugin must register default pretty name 'Decred' for DCR-CHAIN");
+
+        var getLink = typeof(DecredPlugin).GetMethod(
+            "GetBlockExplorerLink", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.NotNull(getLink);
+        Assert.Equal("https://dcrdata.decred.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Mainnet]));
+        Assert.Equal("https://dcrdata.decred.org/tx/{0}", (string)getLink.Invoke(null, [null]));
+        Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Testnet]));
+        Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Regtest]));
     }
 }

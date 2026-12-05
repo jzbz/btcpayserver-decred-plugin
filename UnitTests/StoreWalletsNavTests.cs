@@ -39,5 +39,25 @@ public static class StoreWalletsNavTests
         Assert.NotNull(action);
         var httpGet = action.GetCustomAttribute<HttpGetAttribute>();
         Assert.NotNull(httpGet);
+
+        // Verify sidebar nav checks configuration, active state, and enabled status dot.
+        Assert.Contains("DecredLikeConfigurationItems.ContainsKey(\"DCR\")", viewContent);
+        Assert.Contains("btcpay-status--", viewContent);
+        Assert.Contains("isActive ? \"active\" : \"\"", viewContent);
+    }
+
+    [UnitTest]
+    public static void ViewDecredLikePaymentData_UsesInvoiceDetailsModelAndMarksReplacedPayments()
+    {
+        var navPath = FindViewPath();
+        var viewPath = Path.Combine(Path.GetDirectoryName(navPath)!, "ViewDecredLikePaymentData.cshtml");
+        var content = File.ReadAllText(viewPath);
+
+        Assert.Contains("@model InvoiceDetailsModel", content);
+        Assert.False(content.Contains("Model as IEnumerable<PaymentEntity>"),
+            "ViewDecredLikePaymentData must bind InvoiceDetailsModel, not IEnumerable<PaymentEntity>");
+        Assert.Contains("Model.Payments", content);
+        Assert.Contains("Replaced", content);
+        Assert.Contains("vc:truncate-center", content);
     }
 }

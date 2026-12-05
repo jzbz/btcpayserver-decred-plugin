@@ -1,34 +1,97 @@
+@using System
+@using System.Linq
+@using BTCPayServer.Models.InvoicingModels
 @using BTCPayServer.Payments
 @using BTCPayServer.Plugins.Decred.Payments
+@using BTCPayServer.Services
 @using BTCPayServer.Services.Invoices
-@inject BTCPayServer.Services.TransactionLinkProviders TransactionLinkProviders
+@model InvoiceDetailsModel
+@inject DisplayFormatter DisplayFormatter
+@inject TransactionLinkProviders TransactionLinkProviders
+@inject PaymentMethodHandlerDictionary Handlers
 @{
-    var paymentEntities = Model as IEnumerable<PaymentEntity>;
-    if (paymentEntities == null) return;
+    var payments = Model.Payments
+        .Select(payment =>
+        {
+            if (!Handlers.TryGetValue(payment.PaymentMethodId, out var h) ||
+                h is not DecredLikePaymentMethodHandler handler)
+                return null;
 
-    var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
-    var payments = paymentEntities.Where(p => p.PaymentMethodId == pmi).ToList();
-    if (!payments.Any()) return;
+            var data = handler.ParsePaymentDetails(payment.Details) as DecredLikePaymentData;
+            if (data == null)
+                return null;
+
+            var prompt = payment.InvoiceEntity?.GetPaymentPrompt(payment.PaymentMethodId);
+            var promptDetails = prompt?.Details != null
+                ? handler.ParsePaymentPromptDetails(prompt.Details) as DecredPaymentPromptDetails
+                : null;
+            var confReq = payment.InvoiceEntity != null
+                ? DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, payment.InvoiceEntity.SpeedPolicy)
+                : 1;
+            var confirmations = data.ConfirmationCount < 0
+                ? "Conflicted"
+                : $"{Math.Min(confReq, data.ConfirmationCount)} / {confReq}";
+
+            var txLink = string.IsNullOrEmpty(data.TransactionId)
+                ? null
+                : TransactionLinkProviders.GetTransactionLink(payment.PaymentMethodId, data.TransactionId);
+
+            return new
+            {
+                payment.PaymentMethodId,
+                Destination = data.Address ?? payment.Destination,
+                data.TransactionId,
+                TransactionLink = txLink,
+                Confirmations = confirmations,
+                payment.Value,
+                payment.Currency,
+                Replaced = !payment.Accounted
+            };
+        })
+        .Where(p => p != null)
+        .ToList();
 }
 
-@foreach (var payment in payments)
+@if (payments.Any())
 {
-    var data = payment.Details?.ToObject<DecredLikePaymentData>();
-    if (data == null) continue;
-
-    var txLink = string.IsNullOrEmpty(data.TransactionId)
-        ? null
-        : TransactionLinkProviders.GetTransactionLink(pmi, data.TransactionId);
-
-    <div class="transaction-info">
-        <span class="badge bg-info">DCR</span>
-        <span>@payment.Value DCR</span>
-        @if (!string.IsNullOrEmpty(txLink))
-        {
-            <a href="@txLink"
-               target="_blank" rel="noreferrer noopener"
-               class="text-break">@data.TransactionId</a>
-        }
-        <span class="text-muted">(@data.ConfirmationCount confirmations)</span>
-    </div>
+    <section>
+        <h5>Decred Payments</h5>
+        <div class="invoice-payments table-responsive mt-0">
+            <table class="table table-hover mb-0">
+                <thead>
+                <tr>
+                    <th class="w-75px">Payment Method</th>
+                    <th class="w-175px">Destination</th>
+                    <th class="text-nowrap">Payment Proof</th>
+                    <th class="text-end">Confirmations</th>
+                    <th class="w-150px text-end">Paid</th>
+                </tr>
+                </thead>
+                <tbody>
+                @foreach (var payment in payments)
+                {
+                    <tr style="@(payment.Replaced ? "text-decoration: line-through" : "")">
+                        <td>@payment.PaymentMethodId</td>
+                        <td>
+                            <vc:truncate-center text="@payment.Destination" classes="truncate-center-id" />
+                        </td>
+                        <td>
+                            <vc:truncate-center text="@payment.TransactionId" link="@payment.TransactionLink" classes="truncate-center-id" />
+                        </td>
+                        <td class="text-end">
+                            @payment.Confirmations
+                            @if (payment.Replaced)
+                            {
+                                <span class="badge bg-danger ms-1">Replaced</span>
+                            }
+                        </td>
+                        <td class="payment-value text-end text-nowrap">
+                            <span data-sensitive class="text-success">@DisplayFormatter.Currency(payment.Value, payment.Currency)</span>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    </section>
 }

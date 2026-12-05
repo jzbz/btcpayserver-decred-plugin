@@ -1,11 +1,25 @@
+@using System
+@using BTCPayServer.Data
+@using BTCPayServer.Payments
 @model BTCPayServer.Components.MainNav.MainNavViewModel
+@inject DecredLikeConfiguration DecredConfig
 
-@if (Model.Store != null)
+@if (Model.Store != null && DecredConfig.DecredLikeConfigurationItems.ContainsKey("DCR"))
 {
+    var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
+    var enabled = !Model.Store.GetStoreBlob().IsExcluded(pmi);
+    var isActive = ViewContext.RouteData.Values.TryGetValue("Controller", out var controller) &&
+                   controller != null &&
+                   string.Equals(controller.ToString(), "DecredLikeStore", StringComparison.OrdinalIgnoreCase) &&
+                   ViewContext.RouteData.Values.TryGetValue("cryptoCode", out var cryptoCode) &&
+                   string.Equals(cryptoCode?.ToString(), "DCR", StringComparison.OrdinalIgnoreCase);
+
     <li class="nav-item">
-        <a class="nav-link" asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
+        <a class="nav-link @(isActive ? "active" : "")"
+           asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
            asp-route-storeId="@Model.Store.Id" asp-route-cryptoCode="DCR">
-            Decred
+            <span class="me-2 btcpay-status btcpay-status--@(enabled ? "enabled" : "pending")"></span>
+            <span>Decred</span>
         </a>
     </li>
 }

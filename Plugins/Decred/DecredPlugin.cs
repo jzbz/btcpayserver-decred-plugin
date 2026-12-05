@@ -15,6 +15,8 @@ using BTCPayServer.Plugins.Decred.Services;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Rates;
 using Microsoft.Extensions.DependencyInjection;
+using NBitcoin;
+using NBXplorer;
 
 namespace BTCPayServer.Plugins.Decred;
 
@@ -46,8 +48,12 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         };
 
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
-        var blockExplorerLink = "https://dcrdata.decred.org/tx/{0}";
+        var chainName = services is PluginServiceCollection pluginServices
+            ? pluginServices.BootstrapServices.GetService<NBXplorerNetworkProvider>()?.NetworkType
+            : null;
+        var blockExplorerLink = GetBlockExplorerLink(chainName);
 
+        services.AddDefaultPrettyName(pmi, network.DisplayName);
         services.AddBTCPayNetwork(network)
             .AddTransactionLinkProvider(pmi, new DefaultTransactionLinkProvider(blockExplorerLink));
 
@@ -83,6 +89,11 @@ public class DecredPlugin : BaseBTCPayServerPlugin
 
         services.AddSingleton<ISyncSummaryProvider, DecredSyncSummaryProvider>();
     }
+
+    internal static string GetBlockExplorerLink(ChainName chainName) =>
+        chainName != null && chainName != ChainName.Mainnet
+            ? "https://testnet.dcrdata.org/tx/{0}"
+            : "https://dcrdata.decred.org/tx/{0}";
 
     static void ConfigureDecredConfiguration(IServiceCollection services)
     {

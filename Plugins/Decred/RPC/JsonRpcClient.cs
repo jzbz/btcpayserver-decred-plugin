@@ -9,19 +9,11 @@ using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Decred.RPC;
 
-public class JsonRpcClient
+public class JsonRpcClient(Uri rpcUri, HttpClient httpClient)
 {
-    readonly HttpClient _httpClient;
-    readonly Uri _rpcUri;
     int _nextId;
 
-    public JsonRpcClient(Uri rpcUri, HttpClient httpClient)
-    {
-        _rpcUri = rpcUri;
-        _httpClient = httpClient;
-    }
-
-    public async Task<T> SendCommandAsync<T>(string method, object[] parameters = null,
+    public async Task<T?> SendCommandAsync<T>(string method, object[]? parameters = null,
         CancellationToken cancellationToken = default)
     {
         var id = Interlocked.Increment(ref _nextId);
@@ -34,7 +26,7 @@ public class JsonRpcClient
         };
 
         using var content = new StringContent(request.ToString(Formatting.None), Encoding.UTF8, "application/json");
-        using var response = await _httpClient.PostAsync(_rpcUri, content, cancellationToken);
+        using var response = await httpClient.PostAsync(rpcUri, content, cancellationToken);
         var responseString = await response.Content.ReadAsStringAsync(cancellationToken);
 
         JObject responseJson;
@@ -81,19 +73,14 @@ public class JsonRpcClient
         return result.ToObject<T>();
     }
 
-    public Task SendCommandAsync(string method, object[] parameters = null,
+    public Task SendCommandAsync(string method, object[]? parameters = null,
         CancellationToken cancellationToken = default)
     {
         return SendCommandAsync<JToken>(method, parameters, cancellationToken);
     }
 }
 
-public class JsonRpcException : Exception
+public class JsonRpcException(int code, string message) : Exception(message)
 {
-    public int Code { get; }
-
-    public JsonRpcException(int code, string message) : base(message)
-    {
-        Code = code;
-    }
+    public int Code { get; } = code;
 }

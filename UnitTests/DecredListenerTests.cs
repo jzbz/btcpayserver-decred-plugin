@@ -98,7 +98,7 @@ public static class DecredListenerTests
         // With _paymentService == null, attempting to insert a new payment throws NullReferenceException.
         // A conflicted new transaction (confirmations = -1) must be ignored without calling AddPayment.
         var task = (Task)method.Invoke(listener,
-            ["DCR", invoice, "tx-conflicted", 1.0m, -1L, 1700000000L, CancellationToken.None]);
+            ["DCR", DcrPmi, invoice, "tx-conflicted", 1.0m, -1L, 1700000000L]);
         await task;
     }
 

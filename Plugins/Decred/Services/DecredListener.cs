@@ -18,36 +18,19 @@ using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Decred.Services;
 
-public class DecredListener : EventHostedServiceBase
+public class DecredListener(
+    EventAggregator eventAggregator,
+    InvoiceRepository invoiceRepository,
+    DecredRpcProvider rpcProvider,
+    PaymentMethodHandlerDictionary handlers,
+    PaymentService paymentService,
+    ILogger<DecredListener> logger) : EventHostedServiceBase(eventAggregator, logger)
 {
-    readonly InvoiceRepository _invoiceRepository;
-    readonly DecredRpcProvider _rpcProvider;
-    readonly PaymentMethodHandlerDictionary _handlers;
-    readonly PaymentService _paymentService;
-    readonly ILogger<DecredListener> _logger;
-
-    public DecredListener(
-        EventAggregator eventAggregator,
-        InvoiceRepository invoiceRepository,
-        DecredRpcProvider rpcProvider,
-        PaymentMethodHandlerDictionary handlers,
-        PaymentService paymentService,
-        ILogger<DecredListener> logger) : base(eventAggregator, logger)
-    {
-        _invoiceRepository = invoiceRepository;
-        _rpcProvider = rpcProvider;
-        _handlers = handlers;
-        _paymentService = paymentService;
-        _logger = logger;
-    }
-
     // dcrwallet caps a request at 4 MB; a thousand addresses is about 40 kB.
     const int AddressesPerRequest = 1000;
 
     // Stopwatch timestamp of the most recent scan's start.
     long _lastScanStarted = long.MinValue;
-
-    PaymentMethodId Pmi => PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
 
     protected override void SubscribeToEvents()
     {
@@ -60,7 +43,7 @@ public class DecredListener : EventHostedServiceBase
         switch (evt)
         {
             case DecredRpcProvider.DecredDaemonStateChange stateChange:
-                if (_rpcProvider.IsAvailable(stateChange.CryptoCode))
+                if (rpcProvider.IsAvailable(stateChange.CryptoCode))
                     await UpdateAnyPendingPayments(stateChange.CryptoCode, cancellationToken);
                 break;
 
@@ -79,12 +62,13 @@ public class DecredListener : EventHostedServiceBase
     {
         _lastScanStarted = Stopwatch.GetTimestamp();
 
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
+        var walletClient = rpcProvider.GetWalletClient(cryptoCode);
         if (walletClient == null) return;
 
-        var invoices = await _invoiceRepository.GetMonitoredInvoices(Pmi, cancellationToken);
+        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
+        var invoices = await invoiceRepository.GetMonitoredInvoices(pmi, cancellationToken);
         var monitored = invoices
-            .Select(invoice => (Invoice: invoice, Address: invoice.GetPaymentPrompt(Pmi)?.Destination))
+            .Select(invoice => (Invoice: invoice, Address: invoice.GetPaymentPrompt(pmi)?.Destination))
             .Where(m => m.Address != null)
             .ToList();
         if (monitored.Count == 0) return;
@@ -94,11 +78,11 @@ public class DecredListener : EventHostedServiceBase
         try
         {
             (received, isComplete) = await GetReceivedByAddress(walletClient,
-                monitored.Select(m => m.Address).Distinct().ToArray(), cancellationToken);
+                monitored.Select(m => m.Address!).Distinct().ToArray(), cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning(ex, "Error fetching {CryptoCode} transactions for {Count} monitored invoices",
+            logger.LogWarning(ex, "Error fetching {CryptoCode} transactions for {Count} monitored invoices",
                 cryptoCode, monitored.Count);
             return;
         }
@@ -110,12 +94,12 @@ public class DecredListener : EventHostedServiceBase
                 var seenTxIds = new HashSet<string>();
                 // One entry per output: sum outputs of the same transaction paying
                 // this address so the payment is not undercounted.
-                foreach (var group in received[address].Where(t => !string.IsNullOrEmpty(t.TxId)).GroupBy(t => t.TxId))
+                foreach (var group in received[address!].Where(t => !string.IsNullOrEmpty(t.TxId)).GroupBy(t => t.TxId!))
                 {
                     seenTxIds.Add(group.Key);
                     var first = group.First();
-                    await HandlePaymentData(cryptoCode, invoice, group.Key,
-                        group.Sum(t => t.Amount), first.Confirmations, first.Time, cancellationToken);
+                    await HandlePaymentData(cryptoCode, pmi, invoice, group.Key,
+                        group.Sum(t => t.Amount), first.Confirmations, first.Time);
                 }
 
                 // When listaddresstransactions returned the complete set of wallet
@@ -123,17 +107,17 @@ public class DecredListener : EventHostedServiceBase
                 // absent from the reply was evicted or double-spent.
                 if (isComplete)
                 {
-                    var evicted = FindEvictedPayments(invoice, Pmi, seenTxIds);
+                    var evicted = FindEvictedPayments(invoice, pmi, seenTxIds);
                     if (evicted.Count > 0)
                     {
-                        await _paymentService.UpdatePayments(evicted);
+                        await paymentService.UpdatePayments(evicted);
                         EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
                     }
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Error updating payments for invoice {InvoiceId}", invoice.Id);
+                logger.LogWarning(ex, "Error updating payments for invoice {InvoiceId}", invoice.Id);
             }
         }
     }
@@ -151,8 +135,7 @@ public class DecredListener : EventHostedServiceBase
         {
             foreach (var chunk in addresses.Chunk(AddressesPerRequest))
             {
-                var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
-                    "listaddresstransactions", [chunk], cancellationToken);
+                var txs = await walletClient.ListAddressTransactionsAsync(chunk, cancellationToken);
                 if (txs == null) continue;
 
                 // The reply lists every output of each matching transaction, so
@@ -162,7 +145,7 @@ public class DecredListener : EventHostedServiceBase
                 received.AddRange(txs.Where(t =>
                     t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
             }
-            return (received.ToLookup(t => t.Address), true);
+            return (received.ToLookup(t => t.Address!), true);
         }
         catch (JsonRpcException)
         {
@@ -170,12 +153,11 @@ public class DecredListener : EventHostedServiceBase
             // recent transactions, fetched once for all addresses.
             received.Clear();
             var wanted = addresses.ToHashSet();
-            var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
-                "listtransactions", ["*", (object)1000, (object)0], cancellationToken);
+            var txs = await walletClient.ListTransactionsAsync("*", 1000, 0, cancellationToken);
             if (txs != null)
                 received.AddRange(txs.Where(t =>
                     t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
-            return (received.ToLookup(t => t.Address), false);
+            return (received.ToLookup(t => t.Address!), false);
         }
     }
 
@@ -185,9 +167,9 @@ public class DecredListener : EventHostedServiceBase
         var evicted = new List<PaymentEntity>();
         foreach (var payment in invoice.GetPayments(true))
         {
-            if (payment.PaymentMethodId != pmi || payment.Details is not JObject details)
+            if (payment.PaymentMethodId != pmi)
                 continue;
-            var txId = (string)details["transactionId"];
+            var txId = payment.Details?.ToObject<DecredLikePaymentData>()?.TransactionId;
             if (!string.IsNullOrEmpty(txId) && !seenTxIds.Contains(txId))
             {
                 payment.Status = PaymentStatus.Unaccounted;
@@ -197,20 +179,18 @@ public class DecredListener : EventHostedServiceBase
         return evicted;
     }
 
-    async Task HandlePaymentData(string cryptoCode, InvoiceEntity invoice,
-        string txId, decimal amount, long confirmations, long time, CancellationToken cancellationToken)
+    async Task HandlePaymentData(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
+        string txId, decimal amount, long confirmations, long time)
     {
-        if (!_handlers.TryGetValue(Pmi, out var handler))
+        if (!handlers.TryGetValue(pmi, out var handler))
             return;
 
-        var prompt = invoice.GetPaymentPrompt(Pmi);
+        var prompt = invoice.GetPaymentPrompt(pmi);
         if (prompt == null) return;
 
-        var existingPayments = invoice.GetPayments(false);
-        var existing = existingPayments.FirstOrDefault(p =>
-            p.PaymentMethodId == Pmi &&
-            p.Details is JObject details &&
-            (string)details["transactionId"] == txId);
+        var existing = invoice.GetPayments(false).FirstOrDefault(p =>
+            p.PaymentMethodId == pmi &&
+            p.Details?.ToObject<DecredLikePaymentData>()?.TransactionId == txId);
 
         var paymentData = new DecredLikePaymentData
         {
@@ -228,7 +208,7 @@ public class DecredListener : EventHostedServiceBase
             {
                 existing.Status = status;
                 existing.Details = JToken.FromObject(paymentData);
-                await _paymentService.UpdatePayments([existing]);
+                await paymentService.UpdatePayments([existing]);
                 EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
             }
             return;
@@ -248,19 +228,19 @@ public class DecredListener : EventHostedServiceBase
         };
         newPayment.Set(invoice, handler, paymentData);
 
-        var payment = await _paymentService.AddPayment(newPayment);
+        var payment = await paymentService.AddPayment(newPayment);
         if (payment != null)
         {
             // Notify BTCPayServer that a payment was received so it updates the invoice status
-            var updatedInvoice = payment.InvoiceEntity ?? await _invoiceRepository.GetInvoice(invoice.Id);
+            var updatedInvoice = payment.InvoiceEntity ?? await invoiceRepository.GetInvoice(invoice.Id);
             EventAggregator.Publish(new InvoiceEvent(updatedInvoice, InvoiceEvent.ReceivedPayment)
                 { Payment = payment });
             EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
         }
 
-        _logger.LogInformation(
-            "Payment detected for invoice {InvoiceId}: {Amount} DCR, tx {TxId}, {Confirmations} confirmations",
-            invoice.Id, amount, txId, confirmations);
+        logger.LogInformation(
+            "Payment detected for invoice {InvoiceId}: {Amount} {CryptoCode}, tx {TxId}, {Confirmations} confirmations",
+            invoice.Id, amount, cryptoCode, txId, confirmations);
     }
 
     internal static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)

@@ -1,5 +1,4 @@
 using System.Net.Http;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Logging;
@@ -35,15 +34,12 @@ public static class DecredSummaryUpdaterTests
         startupCts.Cancel();
         await Task.Delay(50);
 
-        var field = typeof(DecredLikeSummaryUpdaterHostedService).GetField(
-            "_updateTask", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(field);
-        var updateTask = (Task)field.GetValue(service);
-        Assert.NotNull(updateTask);
-        Assert.False(updateTask.IsCompleted,
-            "Cancelling StartAsync's startup token must not terminate UpdateLoop");
+        var executeTask = service.ExecuteTask;
+        Assert.NotNull(executeTask);
+        Assert.False(executeTask.IsCompleted,
+            "Cancelling StartAsync's startup token must not terminate ExecuteAsync");
 
         await service.StopAsync(CancellationToken.None);
-        Assert.True(updateTask.IsCompleted, "StopAsync must stop UpdateLoop cleanly");
+        Assert.True(executeTask.IsCompleted, "StopAsync must stop ExecuteAsync cleanly");
     }
 }

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
@@ -22,52 +24,53 @@ namespace BTCPayServer.Plugins.Decred.Controllers;
 [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 [Route("stores/{storeId}/decredlike/{cryptoCode}")]
-public class DecredLikeStoreController : Controller
+public class DecredLikeStoreController(
+    DecredRpcProvider rpcProvider,
+    PaymentMethodHandlerDictionary handlers,
+    StoreRepository storeRepo,
+    IAuthorizationService authorizationService,
+    ILogger<DecredLikeStoreController> logger) : Controller
 {
-    readonly DecredRpcProvider _rpcProvider;
-    readonly PaymentMethodHandlerDictionary _handlers;
-    readonly StoreRepository _storeRepo;
-    readonly IAuthorizationService _authorizationService;
-    readonly ILogger<DecredLikeStoreController> _logger;
-
-    public DecredLikeStoreController(
-        DecredRpcProvider rpcProvider,
-        PaymentMethodHandlerDictionary handlers,
-        StoreRepository storeRepo,
-        IAuthorizationService authorizationService,
-        ILogger<DecredLikeStoreController> logger)
-    {
-        _rpcProvider = rpcProvider;
-        _handlers = handlers;
-        _storeRepo = storeRepo;
-        _authorizationService = authorizationService;
-        _logger = logger;
-    }
+    const string ReceiveAddressTempDataKey = "DecredReceiveAddress";
 
     async Task<bool> IsServerAdminAsync() =>
-        (await _authorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
+        (await authorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
 
     StoreData StoreData => HttpContext.GetStoreData();
 
     // The route takes any crypto code, but only a chain this plugin registered
     // may be read or configured through it: saving under another code would
     // replace that payment method's own settings.
-    bool IsDecredLike(string cryptoCode) =>
-        _handlers.TryGetValue(PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode), out var handler) &&
-        handler is DecredLikePaymentMethodHandler;
+    bool TryResolveCryptoCode(string cryptoCode, out string normalized)
+    {
+        normalized = cryptoCode.ToUpperInvariant();
+        return handlers.TryGetValue(PaymentTypes.CHAIN.GetPaymentMethodId(normalized), out var handler) &&
+               handler is DecredLikePaymentMethodHandler;
+    }
+
+    bool TryResolveWalletClient(string cryptoCode, out string normalized, [NotNullWhen(true)] out JsonRpcClient? walletClient)
+    {
+        walletClient = null;
+        if (!TryResolveCryptoCode(cryptoCode, out normalized))
+            return false;
+
+        walletClient = rpcProvider.GetWalletClient(normalized);
+        return walletClient != null;
+    }
+
+    IActionResult RedirectToSettings(string cryptoCode) =>
+        RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
+            new { storeId = StoreData.Id, cryptoCode });
 
     [HttpGet("")]
     public async Task<IActionResult> GetStoreDecredLikePaymentMethod(string cryptoCode)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
+        if (!TryResolveCryptoCode(cryptoCode, out cryptoCode))
             return NotFound();
 
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
-        var storeBlob = StoreData.GetStoreBlob();
-        var enabled = !storeBlob.IsExcluded(pmi);
-
-        var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, _handlers)
+        var enabled = !StoreData.GetStoreBlob().IsExcluded(pmi);
+        var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, handlers)
             ?? new DecredPaymentPromptDetails();
 
         var isServerAdmin = await IsServerAdminAsync();
@@ -75,14 +78,14 @@ public class DecredLikeStoreController : Controller
         {
             CryptoCode = cryptoCode,
             Enabled = enabled,
-            AccountName = string.IsNullOrWhiteSpace(config.AccountName) ? "default" : config.AccountName,
+            AccountName = DecredPaymentPromptDetails.NormalizeAccountName(config.AccountName),
             InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold,
             IsServerAdmin = isServerAdmin,
-            GeneratedReceiveAddress = TempData?["DecredReceiveAddress"] as string
+            GeneratedReceiveAddress = TempData?[ReceiveAddressTempDataKey] as string
         };
         PopulateWalletStatus(model);
         if (isServerAdmin)
-            await PopulateAdminWalletDetails(cryptoCode, model);
+            await PopulateAdminWalletDetails(cryptoCode, model, HttpContext.RequestAborted);
 
         return View("Decred/GetStoreDecredLikePaymentMethod", model);
     }
@@ -92,8 +95,7 @@ public class DecredLikeStoreController : Controller
     public async Task<IActionResult> SetStoreDecredLikePaymentMethod(string cryptoCode,
         DecredStoreViewModel model)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
+        if (!TryResolveCryptoCode(cryptoCode, out cryptoCode))
             return NotFound();
 
         var isServerAdmin = await IsServerAdminAsync();
@@ -112,7 +114,7 @@ public class DecredLikeStoreController : Controller
                 model.AccountName = existingAccount;
             PopulateWalletStatus(model);
             if (isServerAdmin)
-                await PopulateAdminWalletDetails(cryptoCode, model);
+                await PopulateAdminWalletDetails(cryptoCode, model, HttpContext.RequestAborted);
             return View("Decred/GetStoreDecredLikePaymentMethod", model);
         }
 
@@ -126,7 +128,7 @@ public class DecredLikeStoreController : Controller
         // admins may assign which wallet account a store receives into and
         // spends from; non-admin store owners keep the existing account.
         var accountName = isServerAdmin
-            ? (string.IsNullOrWhiteSpace(model.AccountName) ? "default" : model.AccountName.Trim())
+            ? DecredPaymentPromptDetails.NormalizeAccountName(model.AccountName)
             : existingAccount;
 
         var promptDetails = new DecredPaymentPromptDetails
@@ -137,37 +139,30 @@ public class DecredLikeStoreController : Controller
 
         StoreData.SetPaymentMethodConfig(pmi, JObject.FromObject(promptDetails));
 
-        await _storeRepo.UpdateStore(StoreData);
+        await storeRepo.UpdateStore(StoreData);
 
         TempData[WellKnownTempData.SuccessMessage] = $"{cryptoCode} payment method updated.";
-        return RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
-            new { storeId = StoreData.Id, cryptoCode });
+        return RedirectToSettings(cryptoCode);
     }
 
     [HttpPost("accounts/create")]
     [ValidateAntiForgeryToken]
     [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-    public async Task<IActionResult> CreateAccount(string cryptoCode, string newAccountName)
+    public async Task<IActionResult> CreateAccount(string cryptoCode, string? newAccountName)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
-            return NotFound();
-
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null)
+        if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
         var trimmed = newAccountName?.Trim();
         if (string.IsNullOrWhiteSpace(trimmed))
         {
             TempData[WellKnownTempData.ErrorMessage] = "Account name is required.";
-            return RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
-                new { storeId = StoreData.Id, cryptoCode });
+            return RedirectToSettings(cryptoCode);
         }
 
         try
         {
-            await walletClient.SendCommandAsync("createnewaccount", [trimmed]);
+            await walletClient.CreateNewAccountAsync(trimmed);
             TempData[WellKnownTempData.SuccessMessage] = $"Created wallet account '{trimmed}'.";
         }
         catch (JsonRpcException ex)
@@ -176,13 +171,12 @@ public class DecredLikeStoreController : Controller
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Transport error creating {CryptoCode} wallet account {AccountName}",
+            logger.LogWarning(ex, "Transport error creating {CryptoCode} wallet account {AccountName}",
                 cryptoCode, trimmed);
             TempData[WellKnownTempData.ErrorMessage] = "Could not reach the wallet to create the account.";
         }
 
-        return RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
-            new { storeId = StoreData.Id, cryptoCode });
+        return RedirectToSettings(cryptoCode);
     }
 
     [HttpPost("receive")]
@@ -190,26 +184,20 @@ public class DecredLikeStoreController : Controller
     [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> GenerateReceiveAddress(string cryptoCode)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
-            return NotFound();
-
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null)
+        if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
         var account = GetConfiguredAccount(cryptoCode);
         try
         {
-            var address = await walletClient.SendCommandAsync<string>(
-                "getnewaddress", [account, "ignore"]);
+            var address = await walletClient.GetNewAddressAsync(account);
             if (string.IsNullOrEmpty(address))
             {
                 TempData[WellKnownTempData.ErrorMessage] = "The wallet returned no address.";
             }
             else
             {
-                TempData["DecredReceiveAddress"] = address;
+                TempData[ReceiveAddressTempDataKey] = address;
                 TempData[WellKnownTempData.SuccessMessage] = $"Generated receive address in account '{account}'.";
             }
         }
@@ -219,12 +207,11 @@ public class DecredLikeStoreController : Controller
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Transport error generating {CryptoCode} receive address", cryptoCode);
+            logger.LogWarning(ex, "Transport error generating {CryptoCode} receive address", cryptoCode);
             TempData[WellKnownTempData.ErrorMessage] = "Could not reach the wallet to generate an address.";
         }
 
-        return RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
-            new { storeId = StoreData.Id, cryptoCode });
+        return RedirectToSettings(cryptoCode);
     }
 
     // The dcrwallet instance is shared by the whole server, so sending funds is
@@ -233,12 +220,7 @@ public class DecredLikeStoreController : Controller
     [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> WalletSend(string cryptoCode)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
-            return NotFound();
-
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null)
+        if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
         var model = new DecredWalletSendViewModel
@@ -246,7 +228,7 @@ public class DecredLikeStoreController : Controller
             CryptoCode = cryptoCode,
             AccountName = GetConfiguredAccount(cryptoCode)
         };
-        await PopulateBalance(walletClient, model);
+        await PopulateBalance(walletClient, model, HttpContext.RequestAborted);
 
         return View("Decred/WalletSend", model);
     }
@@ -256,20 +238,15 @@ public class DecredLikeStoreController : Controller
     [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> WalletSend(string cryptoCode, DecredWalletSendViewModel model)
     {
-        cryptoCode = cryptoCode.ToUpperInvariant();
-        if (!IsDecredLike(cryptoCode))
+        if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
         model.CryptoCode = cryptoCode;
         // The source account comes from the store configuration, never from the form.
         model.AccountName = GetConfiguredAccount(cryptoCode);
 
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
-        if (walletClient == null)
-            return NotFound();
-
         // Refresh balance for the view.
-        await PopulateBalance(walletClient, model);
+        await PopulateBalance(walletClient, model, HttpContext.RequestAborted);
 
         if (string.IsNullOrWhiteSpace(model.DestinationAddress))
             ModelState.AddModelError(nameof(model.DestinationAddress), "Address is required.");
@@ -286,9 +263,9 @@ public class DecredLikeStoreController : Controller
         {
             try
             {
-                var validation = await walletClient.SendCommandAsync<ValidateAddressResponse>(
-                    "validateaddress", new object[] { model.DestinationAddress });
-                if (!validation.IsValid)
+                var validation = await walletClient.ValidateAddressAsync(
+                    model.DestinationAddress, HttpContext.RequestAborted);
+                if (validation is not { IsValid: true })
                     ModelState.AddModelError(nameof(model.DestinationAddress), "Invalid Decred address.");
             }
             catch
@@ -303,9 +280,11 @@ public class DecredLikeStoreController : Controller
         try
         {
             // sendtoaddress only spends the "default" account; sendfrom spends the
-            // account the store is actually configured to receive into.
-            var txid = await walletClient.SendCommandAsync<string>(
-                "sendfrom", new object[] { model.AccountName, model.DestinationAddress, model.Amount });
+            // account the store is actually configured to receive into. Intentionally
+            // do not pass RequestAborted so a client disconnect mid-send cannot drop
+            // the returned txid after broadcast.
+            var txid = await walletClient.SendFromAsync(
+                model.AccountName, model.DestinationAddress!, model.Amount);
 
             // Without a transaction ID there is nothing to show that a send happened.
             if (string.IsNullOrEmpty(txid))
@@ -324,7 +303,7 @@ public class DecredLikeStoreController : Controller
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Transport error sending {CryptoCode} from account {AccountName}",
+            logger.LogWarning(ex, "Transport error sending {CryptoCode} from account {AccountName}",
                 cryptoCode, model.AccountName);
             ModelState.AddModelError(string.Empty,
                 "Could not confirm whether the transaction was broadcast due to a wallet communication error. " +
@@ -336,58 +315,70 @@ public class DecredLikeStoreController : Controller
     string GetConfiguredAccount(string cryptoCode)
     {
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
-        var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, _handlers);
-        return string.IsNullOrWhiteSpace(config?.AccountName) ? "default" : config.AccountName;
+        var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, handlers);
+        return DecredPaymentPromptDetails.NormalizeAccountName(config?.AccountName);
     }
 
     void PopulateWalletStatus(DecredStoreViewModel model)
     {
-        var summary = _rpcProvider.GetSummary(model.CryptoCode);
+        var summary = rpcProvider.GetSummary(model.CryptoCode);
         model.WalletAvailable = summary?.WalletAvailable ?? false;
         model.Synced = summary?.Synced ?? false;
         model.WalletHeight = summary?.WalletHeight ?? 0;
         model.HeadersFetchProgress = summary?.HeadersFetchProgress;
     }
 
-    async Task PopulateAdminWalletDetails(string cryptoCode, DecredStoreViewModel model)
+    async Task PopulateAdminWalletDetails(string cryptoCode, DecredStoreViewModel model,
+        CancellationToken cancellationToken)
     {
-        var walletClient = _rpcProvider.GetWalletClient(cryptoCode);
+        var walletClient = rpcProvider.GetWalletClient(cryptoCode);
         if (walletClient == null)
             return;
 
+        await Task.WhenAll(
+            FetchAccountsAndBalance(walletClient, cryptoCode, model, cancellationToken),
+            FetchRecentTransactions(walletClient, cryptoCode, model, cancellationToken));
+    }
+
+    async Task FetchAccountsAndBalance(JsonRpcClient walletClient, string cryptoCode,
+        DecredStoreViewModel model, CancellationToken cancellationToken)
+    {
         try
         {
-            var balance = await walletClient.SendCommandAsync<GetBalanceResponse>("getbalance");
-            if (balance?.Balances != null)
-            {
-                model.AvailableAccounts = balance.Balances
-                    .Where(b => !string.IsNullOrEmpty(b.AccountName))
-                    .Select(b => new DecredAccountOption
-                    {
-                        Name = b.AccountName,
-                        Spendable = b.Spendable,
-                        Total = b.Total
-                    })
-                    .ToList();
+            var balance = await walletClient.GetBalanceAsync(cancellationToken);
+            if (balance?.Balances == null)
+                return;
 
-                var active = balance.Balances.FirstOrDefault(b => b.AccountName == model.AccountName);
-                if (active != null)
+            model.AvailableAccounts = balance.Balances
+                .Where(b => !string.IsNullOrEmpty(b.AccountName))
+                .Select(b => new DecredAccountOption
                 {
-                    model.SpendableBalance = active.Spendable;
-                    model.TotalBalance = active.Total;
-                    model.UnconfirmedBalance = active.Unconfirmed;
-                }
+                    Name = b.AccountName!,
+                    Spendable = b.Spendable,
+                    Total = b.Total
+                })
+                .ToList();
+
+            var active = balance.Balances.FirstOrDefault(b => b.AccountName == model.AccountName);
+            if (active != null)
+            {
+                model.SpendableBalance = active.Spendable;
+                model.TotalBalance = active.Total;
+                model.UnconfirmedBalance = active.Unconfirmed;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug(ex, "Failed to fetch {CryptoCode} accounts for settings view", cryptoCode);
+            logger.LogDebug(ex, "Failed to fetch {CryptoCode} accounts for settings view", cryptoCode);
         }
+    }
 
+    async Task FetchRecentTransactions(JsonRpcClient walletClient, string cryptoCode,
+        DecredStoreViewModel model, CancellationToken cancellationToken)
+    {
         try
         {
-            var txs = await walletClient.SendCommandAsync<ListTransactionsEntry[]>(
-                "listtransactions", [model.AccountName, (object)10, (object)0]);
+            var txs = await walletClient.ListTransactionsAsync(model.AccountName, 10, 0, cancellationToken);
             if (txs != null)
             {
                 model.RecentTransactions = txs
@@ -397,35 +388,36 @@ public class DecredLikeStoreController : Controller
                     .ToList();
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug(ex, "Failed to fetch recent {CryptoCode} transactions for account {AccountName}",
+            logger.LogDebug(ex, "Failed to fetch recent {CryptoCode} transactions for account {AccountName}",
                 cryptoCode, model.AccountName);
         }
     }
 
-    async Task PopulateBalance(JsonRpcClient walletClient, DecredWalletSendViewModel model)
+    async Task PopulateBalance(JsonRpcClient walletClient, DecredWalletSendViewModel model,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var balance = await walletClient.SendCommandAsync<GetBalanceResponse>("getbalance");
-            var account = balance.Balances?.FirstOrDefault(b => b.AccountName == model.AccountName);
+            var balance = await walletClient.GetBalanceAsync(cancellationToken);
+            var account = balance?.Balances?.FirstOrDefault(b => b.AccountName == model.AccountName);
             model.SpendableBalance = account?.Spendable ?? 0;
             model.TotalBalance = account?.Total ?? 0;
             model.UnconfirmedBalance = account?.Unconfirmed ?? 0;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug(ex, "Failed to fetch {CryptoCode} wallet balance", model.CryptoCode);
+            logger.LogDebug(ex, "Failed to fetch {CryptoCode} wallet balance", model.CryptoCode);
         }
     }
 }
 
 public class DecredStoreViewModel
 {
-    public string CryptoCode { get; set; }
+    public string CryptoCode { get; set; } = string.Empty;
     public bool Enabled { get; set; }
-    public string AccountName { get; set; } = "default";
+    public string AccountName { get; set; } = DecredPaymentPromptDetails.DefaultAccountName;
     public int? InvoiceSettledConfirmationThreshold { get; set; }
     public bool IsServerAdmin { get; set; }
     public bool WalletAvailable { get; set; }
@@ -435,23 +427,23 @@ public class DecredStoreViewModel
     public decimal SpendableBalance { get; set; }
     public decimal TotalBalance { get; set; }
     public decimal UnconfirmedBalance { get; set; }
-    public string GeneratedReceiveAddress { get; set; }
+    public string? GeneratedReceiveAddress { get; set; }
     public List<DecredAccountOption> AvailableAccounts { get; set; } = [];
     public List<ListTransactionsEntry> RecentTransactions { get; set; } = [];
 }
 
-public class DecredAccountOption
+public sealed record DecredAccountOption
 {
-    public string Name { get; set; }
-    public decimal Spendable { get; set; }
-    public decimal Total { get; set; }
+    public required string Name { get; init; }
+    public decimal Spendable { get; init; }
+    public decimal Total { get; init; }
 }
 
 public class DecredWalletSendViewModel
 {
-    public string CryptoCode { get; set; }
-    public string AccountName { get; set; } = "default";
-    public string DestinationAddress { get; set; }
+    public string CryptoCode { get; set; } = string.Empty;
+    public string AccountName { get; set; } = DecredPaymentPromptDetails.DefaultAccountName;
+    public string? DestinationAddress { get; set; }
     public decimal Amount { get; set; }
     public decimal SpendableBalance { get; set; }
     public decimal TotalBalance { get; set; }

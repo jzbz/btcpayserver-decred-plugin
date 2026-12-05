@@ -339,7 +339,9 @@
                                 var badgeClass = isReceive ? "bg-success" : (isSend ? "bg-danger" : "bg-secondary");
                                 var amountClass = (tx.Amount >= 0 ? "text-success" : "text-danger") + (tx.Confirmations > 0 ? "" : " opacity-50");
                                 var amountPrefix = tx.Amount > 0 ? "+" : "";
-                                var txLink = TransactionLinkProviders.GetTransactionLink(pmi, tx.TxId);
+                                var txLink = string.IsNullOrEmpty(tx.TxId)
+                                    ? null
+                                    : TransactionLinkProviders.GetTransactionLink(pmi, tx.TxId);
                                 <tr>
                                     <td class="align-middle text-nowrap">
                                         @if (tx.Time > 0)

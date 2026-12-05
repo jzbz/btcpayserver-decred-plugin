@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.Decred.Configuration;
 using BTCPayServer.Plugins.Decred.RPC;
-using BTCPayServer.Plugins.Decred.RPC.Models;
 using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.Decred.Services;
@@ -18,10 +17,7 @@ public class DecredRpcProvider
     readonly ILogger<DecredRpcProvider> _logger;
     readonly ConcurrentDictionary<string, DecredLikeSummary> _summaries = new();
 
-    public class DecredDaemonStateChange
-    {
-        public string CryptoCode { get; set; }
-    }
+    public sealed record DecredDaemonStateChange(string CryptoCode);
 
     public DecredRpcProvider(
         DecredLikeConfiguration configuration,
@@ -40,15 +36,12 @@ public class DecredRpcProvider
         _walletClients = walletClients.ToImmutable();
     }
 
-    public DecredLikeSummary GetSummary(string cryptoCode)
-    {
-        _summaries.TryGetValue(cryptoCode, out var summary);
-        return summary;
-    }
+    public DecredLikeSummary? GetSummary(string cryptoCode) =>
+        _summaries.TryGetValue(cryptoCode, out var summary) ? summary : null;
 
     public IEnumerable<string> GetCryptoCodes() => _walletClients.Keys;
 
-    public JsonRpcClient GetWalletClient(string cryptoCode) =>
+    public JsonRpcClient? GetWalletClient(string cryptoCode) =>
         _walletClients.TryGetValue(cryptoCode, out var client) ? client : null;
 
     public bool IsAvailable(string cryptoCode) =>
@@ -75,8 +68,8 @@ public class DecredRpcProvider
                 return;
             }
 
-            var walletInfo = await walletClient.SendCommandAsync<WalletGetInfoResponse>(
-                "getinfo", cancellationToken: cancellationToken);
+            var walletInfo = await walletClient.GetInfoAsync(cancellationToken)
+                ?? throw new InvalidOperationException("Wallet getinfo returned null.");
 
             bool synced;
             float? headersFetchProgress = null;
@@ -84,8 +77,8 @@ public class DecredRpcProvider
             {
                 // dcrwallet reports its own sync state; trust it rather than
                 // inferring from the block height.
-                var syncStatus = await walletClient.SendCommandAsync<SyncStatusResponse>(
-                    "syncstatus", cancellationToken: cancellationToken);
+                var syncStatus = await walletClient.SyncStatusAsync(cancellationToken)
+                    ?? throw new InvalidOperationException("Wallet syncstatus returned null.");
                 synced = syncStatus.Synced;
                 headersFetchProgress = syncStatus.HeadersFetchProgress;
             }
@@ -126,11 +119,11 @@ public class DecredRpcProvider
     }
 }
 
-public class DecredLikeSummary
+public sealed record DecredLikeSummary
 {
-    public bool Synced { get; set; }
-    public long WalletHeight { get; set; }
-    public float? HeadersFetchProgress { get; set; }
-    public DateTimeOffset UpdatedAt { get; set; }
-    public bool WalletAvailable { get; set; }
+    public bool Synced { get; init; }
+    public long WalletHeight { get; init; }
+    public float? HeadersFetchProgress { get; init; }
+    public DateTimeOffset UpdatedAt { get; init; }
+    public bool WalletAvailable { get; init; }
 }

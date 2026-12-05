@@ -9,94 +9,56 @@ using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.Decred.Services;
 
-public class DecredLikeSummaryUpdaterHostedService : IHostedService, IDisposable
+public class DecredLikeSummaryUpdaterHostedService(
+    DecredRpcProvider rpcProvider,
+    EventAggregator eventAggregator,
+    ILogger<DecredLikeSummaryUpdaterHostedService> logger) : BackgroundService
 {
-    readonly DecredRpcProvider _rpcProvider;
-    readonly ILogger<DecredLikeSummaryUpdaterHostedService> _logger;
-    readonly EventAggregator _eventAggregator;
-    CancellationTokenSource _cts;
-    Task _updateTask;
-
-    public DecredLikeSummaryUpdaterHostedService(
-        DecredRpcProvider rpcProvider,
-        EventAggregator eventAggregator,
-        ILogger<DecredLikeSummaryUpdaterHostedService> logger)
+    public override Task StartAsync(CancellationToken cancellationToken)
     {
-        _rpcProvider = rpcProvider;
-        _eventAggregator = eventAggregator;
-        _logger = logger;
-    }
-
-    public Task StartAsync(CancellationToken cancellationToken)
-    {
+        // BackgroundService links StartAsync's token to ExecuteAsync's stopping
+        // token; decouple them so a short host startup timeout cannot kill the
+        // polling loop after StartAsync returns.
         cancellationToken.ThrowIfCancellationRequested();
-        _cts = new CancellationTokenSource();
-        _updateTask = UpdateLoop(_cts.Token);
-        return Task.CompletedTask;
+        return base.StartAsync(CancellationToken.None);
     }
 
-    async Task UpdateLoop(CancellationToken cancellationToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                var cryptoCodes = _rpcProvider.GetCryptoCodes().ToList();
+                var cryptoCodes = rpcProvider.GetCryptoCodes().ToList();
                 foreach (var cryptoCode in cryptoCodes)
                 {
-                    var previouslyAvailable = _rpcProvider.IsAvailable(cryptoCode);
-                    await _rpcProvider.UpdateSummary(cryptoCode, cancellationToken);
-                    var nowAvailable = _rpcProvider.IsAvailable(cryptoCode);
+                    var previouslyAvailable = rpcProvider.IsAvailable(cryptoCode);
+                    await rpcProvider.UpdateSummary(cryptoCode, stoppingToken);
+                    var nowAvailable = rpcProvider.IsAvailable(cryptoCode);
 
                     if (previouslyAvailable != nowAvailable)
-                    {
-                        _eventAggregator.Publish(new DecredRpcProvider.DecredDaemonStateChange
-                        {
-                            CryptoCode = cryptoCode
-                        });
-                    }
+                        eventAggregator.Publish(new DecredRpcProvider.DecredDaemonStateChange(cryptoCode));
 
                     // Trigger a payment re-check on every poll cycle so the listener
                     // catches payments even without external notifications.
                     if (nowAvailable)
-                    {
-                        _eventAggregator.Publish(new DecredEvent
-                        {
-                            CryptoCode = cryptoCode,
-                            RequestedAt = Stopwatch.GetTimestamp()
-                        });
-                    }
+                        eventAggregator.Publish(new DecredEvent(cryptoCode, Stopwatch.GetTimestamp()));
                 }
 
                 // Poll every 15 seconds when available, 10 seconds when not
-                var allAvailable = cryptoCodes.All(c => _rpcProvider.IsAvailable(c));
+                var allAvailable = cryptoCodes.All(rpcProvider.IsAvailable);
                 await Task.Delay(allAvailable ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(10),
-                    cancellationToken);
+                    stoppingToken);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error in summary updater loop");
-                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+                logger.LogError(ex, "Error in summary updater loop");
+                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
             }
         }
-    }
-
-    public async Task StopAsync(CancellationToken cancellationToken)
-    {
-        _cts?.Cancel();
-        if (_updateTask != null)
-        {
-            try { await _updateTask; }
-            catch (OperationCanceledException) { }
-        }
-    }
-
-    public void Dispose()
-    {
-        _cts?.Dispose();
     }
 }

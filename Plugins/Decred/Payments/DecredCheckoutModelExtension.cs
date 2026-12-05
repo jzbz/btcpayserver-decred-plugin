@@ -5,22 +5,15 @@ using BTCPayServer.Payments.Bitcoin;
 
 namespace BTCPayServer.Plugins.Decred.Payments;
 
-public class DecredCheckoutModelExtension : ICheckoutModelExtension
+public class DecredCheckoutModelExtension(
+    DecredLikeSpecificBtcPayNetwork network,
+    IEnumerable<IPaymentLinkExtension> paymentLinkExtensions) : ICheckoutModelExtension
 {
-    readonly DecredLikeSpecificBtcPayNetwork _network;
-    readonly IPaymentLinkExtension _paymentLinkExtension;
+    readonly IPaymentLinkExtension _paymentLinkExtension =
+        paymentLinkExtensions.Single(p => p.PaymentMethodId == PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode));
 
-    public DecredCheckoutModelExtension(
-        DecredLikeSpecificBtcPayNetwork network,
-        IEnumerable<IPaymentLinkExtension> paymentLinkExtensions)
-    {
-        _network = network;
-        PaymentMethodId = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
-        _paymentLinkExtension = paymentLinkExtensions.Single(p => p.PaymentMethodId == PaymentMethodId);
-    }
-
-    public PaymentMethodId PaymentMethodId { get; }
-    public string Image => _network.CryptoImagePath;
+    public PaymentMethodId PaymentMethodId { get; } = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
+    public string Image => network.CryptoImagePath;
     public string Badge => "";
 
     public void ModifyCheckoutModel(CheckoutModelContext context)
@@ -31,7 +24,7 @@ public class DecredCheckoutModelExtension : ICheckoutModelExtension
         var paymentData = context.InvoiceEntity.GetPayments(true)
             .Where(p => p.PaymentMethodId == PaymentMethodId)
             .Select(p => p.Details?.ToObject<DecredLikePaymentData>())
-            .Where(d => d != null)
+            .OfType<DecredLikePaymentData>()
             .MinBy(d => d.ConfirmationCount);
 
         if (paymentData != null)

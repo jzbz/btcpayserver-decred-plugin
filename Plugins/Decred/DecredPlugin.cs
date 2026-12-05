@@ -90,8 +90,8 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<ISyncSummaryProvider, DecredSyncSummaryProvider>();
     }
 
-    internal static string GetBlockExplorerLink(ChainName chainName) =>
-        chainName != null && chainName != ChainName.Mainnet
+    internal static string GetBlockExplorerLink(ChainName? chainName) =>
+        chainName is not null && chainName != ChainName.Mainnet
             ? "https://testnet.dcrdata.org/tx/{0}"
             : "https://dcrdata.decred.org/tx/{0}";
 
@@ -168,7 +168,7 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             });
     }
 
-    static X509Certificate2 LoadRpcCertificate(string certPath)
+    static X509Certificate2? LoadRpcCertificate(string? certPath)
     {
         if (string.IsNullOrWhiteSpace(certPath))
             return null;

@@ -70,6 +70,7 @@
                 <tbody>
                 @foreach (var payment in payments)
                 {
+                    if (payment == null) continue;
                     <tr style="@(payment.Replaced ? "text-decoration: line-through" : "")">
                         <td>@payment.PaymentMethodId</td>
                         <td>

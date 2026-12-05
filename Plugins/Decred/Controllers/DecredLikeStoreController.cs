@@ -26,19 +26,25 @@ public class DecredLikeStoreController : Controller
     readonly DecredRpcProvider _rpcProvider;
     readonly PaymentMethodHandlerDictionary _handlers;
     readonly StoreRepository _storeRepo;
+    readonly IAuthorizationService _authorizationService;
     readonly ILogger<DecredLikeStoreController> _logger;
 
     public DecredLikeStoreController(
         DecredRpcProvider rpcProvider,
         PaymentMethodHandlerDictionary handlers,
         StoreRepository storeRepo,
+        IAuthorizationService authorizationService,
         ILogger<DecredLikeStoreController> logger)
     {
         _rpcProvider = rpcProvider;
         _handlers = handlers;
         _storeRepo = storeRepo;
+        _authorizationService = authorizationService;
         _logger = logger;
     }
+
+    async Task<bool> IsServerAdminAsync() =>
+        (await _authorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
 
     StoreData StoreData => HttpContext.GetStoreData();
 
@@ -50,7 +56,7 @@ public class DecredLikeStoreController : Controller
         handler is DecredLikePaymentMethodHandler;
 
     [HttpGet("")]
-    public IActionResult GetStoreDecredLikePaymentMethod(string cryptoCode)
+    public async Task<IActionResult> GetStoreDecredLikePaymentMethod(string cryptoCode)
     {
         cryptoCode = cryptoCode.ToUpperInvariant();
         if (!IsDecredLike(cryptoCode))
@@ -67,8 +73,9 @@ public class DecredLikeStoreController : Controller
         {
             CryptoCode = cryptoCode,
             Enabled = enabled,
-            AccountName = config.AccountName ?? "default",
-            InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold
+            AccountName = string.IsNullOrWhiteSpace(config.AccountName) ? "default" : config.AccountName,
+            InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold,
+            IsServerAdmin = await IsServerAdminAsync()
         };
         PopulateWalletStatus(model);
 
@@ -84,6 +91,9 @@ public class DecredLikeStoreController : Controller
         if (!IsDecredLike(cryptoCode))
             return NotFound();
 
+        var isServerAdmin = await IsServerAdminAsync();
+        var existingAccount = GetConfiguredAccount(cryptoCode);
+
         // min="0" on the input is only a hint to the browser.
         if (model.InvoiceSettledConfirmationThreshold < 0)
             ModelState.AddModelError(nameof(model.InvoiceSettledConfirmationThreshold),
@@ -92,6 +102,9 @@ public class DecredLikeStoreController : Controller
         if (!ModelState.IsValid)
         {
             model.CryptoCode = cryptoCode;
+            model.IsServerAdmin = isServerAdmin;
+            if (!isServerAdmin)
+                model.AccountName = existingAccount;
             PopulateWalletStatus(model);
             return View("Decred/GetStoreDecredLikePaymentMethod", model);
         }
@@ -102,9 +115,16 @@ public class DecredLikeStoreController : Controller
         storeBlob.SetExcluded(pmi, !model.Enabled);
         StoreData.SetStoreBlob(storeBlob);
 
+        // The dcrwallet instance is shared across the server, so only server
+        // admins may assign which wallet account a store receives into and
+        // spends from; non-admin store owners keep the existing account.
+        var accountName = isServerAdmin
+            ? (string.IsNullOrWhiteSpace(model.AccountName) ? "default" : model.AccountName.Trim())
+            : existingAccount;
+
         var promptDetails = new DecredPaymentPromptDetails
         {
-            AccountName = model.AccountName ?? "default",
+            AccountName = accountName,
             InvoiceSettledConfirmationThreshold = model.InvoiceSettledConfirmationThreshold
         };
 
@@ -252,6 +272,7 @@ public class DecredStoreViewModel
     public bool Enabled { get; set; }
     public string AccountName { get; set; } = "default";
     public int? InvoiceSettledConfirmationThreshold { get; set; }
+    public bool IsServerAdmin { get; set; }
     public bool WalletAvailable { get; set; }
     public bool Synced { get; set; }
     public long WalletHeight { get; set; }

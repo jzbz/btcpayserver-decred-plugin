@@ -28,7 +28,7 @@ public class DecredCheckoutModelExtension : ICheckoutModelExtension
         context.Model.CheckoutBodyComponentName = BitcoinCheckoutModelExtension.CheckoutBodyComponentName;
         context.Model.ShowRecommendedFee = false;
 
-        var paymentData = context.InvoiceEntity.GetPayments(false)
+        var paymentData = context.InvoiceEntity.GetPayments(true)
             .Where(p => p.PaymentMethodId == PaymentMethodId)
             .Select(p => p.Details?.ToObject<DecredLikePaymentData>())
             .Where(d => d != null)

@@ -3,7 +3,8 @@
 @if (Model.Store != null)
 {
     <li class="nav-item">
-        <a class="nav-link" href="/stores/@Model.Store.Id/decredlike/DCR">
+        <a class="nav-link" asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
+           asp-route-storeId="@Model.Store.Id" asp-route-cryptoCode="DCR">
             Decred
         </a>
     </li>

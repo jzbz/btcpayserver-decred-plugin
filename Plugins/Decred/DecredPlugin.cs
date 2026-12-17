@@ -71,6 +71,7 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         ConfigureDecredConfiguration(services);
 
         services.AddSingleton<DecredRpcProvider>();
+        services.AddSingleton<IDecredAccountAssignmentStore, StoreRepositoryDecredAccountAssignmentStore>();
         services.AddHostedService<DecredLikeSummaryUpdaterHostedService>();
         services.AddHostedService<DecredListener>();
 

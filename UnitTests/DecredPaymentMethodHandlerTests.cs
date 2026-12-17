@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Threading.Tasks;
+using BTCPayServer.Client;
 using BTCPayServer.Data;
 using BTCPayServer.Logging;
 using BTCPayServer.Payments;
@@ -8,6 +11,8 @@ using BTCPayServer.Plugins.Decred.Configuration;
 using BTCPayServer.Plugins.Decred.Payments;
 using BTCPayServer.Plugins.Decred.Services;
 using BTCPayServer.Services.Invoices;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json.Linq;
 
@@ -18,6 +23,33 @@ public static class DecredPaymentMethodHandlerTests
     sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => client;
+    }
+
+    sealed class InMemoryAccountStore : IDecredAccountAssignmentStore
+    {
+        readonly Dictionary<(string StoreId, string CryptoCode), string> _map = new();
+
+        public Task<string> GetAssignedAccountAsync(string storeId, string cryptoCode) =>
+            Task.FromResult(_map.TryGetValue((storeId, cryptoCode.ToUpperInvariant()), out var acct) ? acct : null);
+
+        public Task SetAssignedAccountAsync(string storeId, string cryptoCode, string accountName)
+        {
+            _map[(storeId, cryptoCode.ToUpperInvariant())] = DecredPaymentPromptDetails.NormalizeAccountName(accountName);
+            return Task.CompletedTask;
+        }
+    }
+
+    sealed class StubAuthService(bool isServerAdmin) : IAuthorizationService
+    {
+        public Task<AuthorizationResult> AuthorizeAsync(
+            ClaimsPrincipal user, object resource, IEnumerable<IAuthorizationRequirement> requirements) =>
+            Task.FromResult(isServerAdmin ? AuthorizationResult.Success() : AuthorizationResult.Failed());
+
+        public Task<AuthorizationResult> AuthorizeAsync(
+            ClaimsPrincipal user, object resource, string policyName) =>
+            Task.FromResult(policyName == Policies.CanModifyServerSettings && !isServerAdmin
+                ? AuthorizationResult.Failed()
+                : AuthorizationResult.Success());
     }
 
     static async Task<(DecredLikePaymentMethodHandler Handler, PaymentMethodContext Context, Func<int> GetNewAddressCalls)>
@@ -104,5 +136,116 @@ public static class DecredPaymentMethodHandlerTests
 
         await Assert.ThrowsAsync<PaymentMethodUnavailableException>(() => handler.ConfigurePrompt(context));
         Assert.Equal(0, getCalls());
+    }
+
+    [UnitTest]
+    public static async Task ValidatePaymentMethodConfig_RejectsNonAdminAccountChangeEvenAfterDelete()
+    {
+        var accountStore = new InMemoryAccountStore();
+        await accountStore.SetAssignedAccountAsync("store-1", "DCR", "store-a");
+        var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
+        var handler = new DecredLikePaymentMethodHandler(network, null, accountStore);
+        var store = new StoreData { Id = "store-1" };
+        var user = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "merchant")], "Greenfield"));
+
+        // Non-admin attempting to switch to another store's account after Greenfield DELETE (previousConfig == null)
+        var modelState = new ModelStateDictionary();
+        var ctx = new PaymentMethodConfigValidationContext(
+            new StubAuthService(isServerAdmin: false),
+            modelState,
+            JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-b", InvoiceSettledConfirmationThreshold = 2 }),
+            user,
+            previousConfig: null,
+            store);
+        await handler.ValidatePaymentMethodConfig(ctx);
+
+        Assert.NotNull(ctx.MissingPermission, "Non-admin changing assigned account after DELETE must fail with MissingPermission");
+        Assert.Equal(Policies.CanModifyServerSettings, ctx.MissingPermission.Permission);
+
+        // Non-admin keeping the admin-assigned account succeeds
+        var okState = new ModelStateDictionary();
+        var okCtx = new PaymentMethodConfigValidationContext(
+            new StubAuthService(isServerAdmin: false),
+            okState,
+            JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-a", InvoiceSettledConfirmationThreshold = 2 }),
+            user,
+            previousConfig: null,
+            store);
+        await handler.ValidatePaymentMethodConfig(okCtx);
+        Assert.True(okCtx.MissingPermission == null);
+        Assert.True(okState.IsValid);
+
+        // Negative confirmation threshold is rejected even for server admins
+        var negState = new ModelStateDictionary();
+        var negCtx = new PaymentMethodConfigValidationContext(
+            new StubAuthService(isServerAdmin: true),
+            negState,
+            JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-a", InvoiceSettledConfirmationThreshold = -1 }),
+            user,
+            previousConfig: null,
+            store);
+        await handler.ValidatePaymentMethodConfig(negCtx);
+        Assert.False(negState.IsValid, "Negative confirmation threshold must fail ModelState validation");
+
+        // Server admin updating account persists the authoritative assignment
+        var adminState = new ModelStateDictionary();
+        var adminCtx = new PaymentMethodConfigValidationContext(
+            new StubAuthService(isServerAdmin: true),
+            adminState,
+            JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-b", InvoiceSettledConfirmationThreshold = 3 }),
+            user,
+            previousConfig: null,
+            store);
+        await handler.ValidatePaymentMethodConfig(adminCtx);
+        Assert.True(adminCtx.MissingPermission == null);
+        Assert.True(adminState.IsValid);
+        Assert.Equal("store-b", await accountStore.GetAssignedAccountAsync("store-1", "DCR"));
+    }
+
+    [UnitTest]
+    public static async Task ConfigurePrompt_UsesAuthoritativeAssignedAccountOverTamperedConfig()
+    {
+        var accountStore = new InMemoryAccountStore();
+        await accountStore.SetAssignedAccountAsync("store-1", "DCR", "assigned-acct");
+
+        string requestedAcct = null;
+        var httpHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var json = JObject.Parse(body);
+            var method = (string)json["method"];
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse("""{"result":{"version":1,"blocks":100,"balance":0,"txfee":0},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse("""{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            if (method == "getnewaddress")
+            {
+                requestedAcct = (string)json["params"]![0];
+                return StubHttpMessageHandler.JsonResponse("""{"result":"DsAssignedAddr","error":null}""");
+            }
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var config = new DecredLikeConfiguration();
+        config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://127.0.0.1:9110")
+        };
+        var rpcProvider = new DecredRpcProvider(config, new FixedHttpClientFactory(new HttpClient(httpHandler)), NullLogger<DecredRpcProvider>.Instance);
+        await rpcProvider.UpdateSummary("DCR");
+
+        var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
+        var handler = new DecredLikePaymentMethodHandler(network, rpcProvider, accountStore);
+        var store = new StoreData { Id = "store-1" };
+        var invoice = new InvoiceEntity { Id = "inv-2", Currency = "DCR" };
+        var pmConfig = JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "tampered-acct" });
+        var context = new PaymentMethodContext(store, new StoreBlob(), pmConfig, handler, invoice, new InvoiceLogs(), null);
+
+        await handler.BeforeFetchingRates(context);
+        await handler.ConfigurePrompt(context);
+
+        Assert.Equal("assigned-acct", requestedAcct);
+        var details = handler.ParsePaymentPromptDetails(context.Prompt.Details) as DecredPaymentPromptDetails;
+        Assert.Equal("assigned-acct", details!.AccountName);
     }
 }

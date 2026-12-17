@@ -140,6 +140,8 @@ public static class DockerEntrypointTests
         Assert.False(compose.Contains("--pass="), "Compose command must not pass --pass= in CLI argv");
         Assert.False(compose.Contains("--password="), "Compose command must not pass --password= in CLI argv");
         Assert.Contains("BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}", compose);
-        Assert.Contains("BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:-btcpay}", compose);
+        Assert.Contains("BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}", compose);
+        Assert.False(compose.Contains("BTCPAY_DCR_RPC_PASSWORD:-btcpay"),
+            "Compose fragment must not provide a weak default RPC password");
     }
 }

@@ -13,7 +13,7 @@ services:
     environment:
       BTCPAY_DCR_WALLET_PASSPHRASE: ${BTCPAY_DCR_WALLET_PASSPHRASE}
       BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
-      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:-btcpay}
+      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}
     command:
       - dcrwallet
       - --spv
@@ -30,7 +30,7 @@ services:
     environment:
       BTCPAY_DCR_WALLET_URI: https://dcrwallet:9110
       BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
-      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:-btcpay}
+      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}
 
 volumes:
   dcr_wallet:

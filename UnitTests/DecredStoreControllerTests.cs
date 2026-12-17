@@ -97,6 +97,7 @@ public static class DecredStoreControllerTests
             else if (pt == typeof(StoreRepository)) args[i] = null;
             else if (pt == typeof(ILogger<DecredLikeStoreController>)) args[i] = logger;
             else if (pt == typeof(IAuthorizationService)) args[i] = authService;
+            else if (pt == typeof(IDecredAccountAssignmentStore)) args[i] = null;
             else throw new InvalidOperationException($"Unexpected constructor param {pt}");
         }
         var controller = (DecredLikeStoreController)ctor.Invoke(args);
@@ -338,9 +339,14 @@ public static class DecredStoreControllerTests
     [UnitTest]
     public static void AdminWalletActions_RequireServerAdminAndAntiForgery()
     {
+        var controllerType = typeof(DecredLikeStoreController);
+        var classAuth = controllerType.GetCustomAttributes<AuthorizeAttribute>()
+            .FirstOrDefault(a => a.Policy == Policies.CanModifyStoreSettings);
+        Assert.NotNull(classAuth, "DecredLikeStoreController must require Policies.CanModifyStoreSettings");
+
         foreach (var actionName in new[] { nameof(DecredLikeStoreController.CreateAccount), nameof(DecredLikeStoreController.GenerateReceiveAddress) })
         {
-            var method = typeof(DecredLikeStoreController).GetMethod(actionName);
+            var method = controllerType.GetMethod(actionName);
             Assert.NotNull(method, $"Missing action {actionName}");
             Assert.True(method.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>() != null,
                 $"{actionName} must require ValidateAntiForgeryToken");
@@ -348,5 +354,29 @@ public static class DecredStoreControllerTests
                 .FirstOrDefault(a => a.Policy == Policies.CanModifyServerSettings);
             Assert.NotNull(auth, $"{actionName} must require Policies.CanModifyServerSettings");
         }
+
+        var walletSendGet = controllerType.GetMethod(nameof(DecredLikeStoreController.WalletSend), [typeof(string)]);
+        Assert.NotNull(walletSendGet, "Missing WalletSend(string) GET overload");
+        Assert.NotNull(
+            walletSendGet.GetCustomAttributes<AuthorizeAttribute>()
+                .FirstOrDefault(a => a.Policy == Policies.CanModifyServerSettings),
+            "WalletSend GET must require Policies.CanModifyServerSettings");
+
+        var walletSendPost = controllerType.GetMethod(
+            nameof(DecredLikeStoreController.WalletSend), [typeof(string), typeof(DecredWalletSendViewModel)]);
+        Assert.NotNull(walletSendPost, "Missing WalletSend(string, DecredWalletSendViewModel) POST overload");
+        Assert.True(walletSendPost.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>() != null,
+            "WalletSend POST must require ValidateAntiForgeryToken");
+        Assert.NotNull(
+            walletSendPost.GetCustomAttributes<AuthorizeAttribute>()
+                .FirstOrDefault(a => a.Policy == Policies.CanModifyServerSettings),
+            "WalletSend POST must require Policies.CanModifyServerSettings");
+
+        var setMethod = controllerType.GetMethod(
+            nameof(DecredLikeStoreController.SetStoreDecredLikePaymentMethod),
+            [typeof(string), typeof(DecredStoreViewModel)]);
+        Assert.NotNull(setMethod, "Missing SetStoreDecredLikePaymentMethod POST action");
+        Assert.True(setMethod.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>() != null,
+            "SetStoreDecredLikePaymentMethod POST must require ValidateAntiForgeryToken");
     }
 }

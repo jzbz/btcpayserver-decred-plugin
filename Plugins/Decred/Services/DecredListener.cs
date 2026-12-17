@@ -91,23 +91,42 @@ public class DecredListener(
         {
             try
             {
+                var groups = received[address!]
+                    .Where(t => !string.IsNullOrEmpty(t.TxId))
+                    .GroupBy(t => t.TxId!)
+                    .ToList();
+
+                var prompt = invoice.GetPaymentPrompt(pmi);
+                var existingByTxId = groups.Count > 0 || isComplete
+                    ? IndexPaymentsByTxId(invoice, pmi)
+                    : null;
+                var requiredConfirmations = prompt != null
+                    ? DecredPaymentPromptDetails.RequiredConfirmations(
+                        prompt.Details?.ToObject<DecredPaymentPromptDetails>(),
+                        invoice.SpeedPolicy)
+                    : 0;
+
                 var seenTxIds = new HashSet<string>();
                 // One entry per output: sum outputs of the same transaction paying
                 // this address so the payment is not undercounted.
-                foreach (var group in received[address!].Where(t => !string.IsNullOrEmpty(t.TxId)).GroupBy(t => t.TxId!))
+                foreach (var group in groups)
                 {
                     seenTxIds.Add(group.Key);
                     var first = group.First();
-                    await HandlePaymentData(cryptoCode, pmi, invoice, group.Key,
-                        group.Sum(t => t.Amount), first.Confirmations, first.Time);
+                    if (prompt != null)
+                    {
+                        await HandlePaymentDataCore(cryptoCode, pmi, invoice, prompt,
+                            requiredConfirmations, existingByTxId!, group.Key,
+                            group.Sum(t => t.Amount), first.Confirmations, first.Time);
+                    }
                 }
 
                 // When listaddresstransactions returned the complete set of wallet
                 // transactions for this address, any previously accounted payment
                 // absent from the reply was evicted or double-spent.
-                if (isComplete)
+                if (isComplete && existingByTxId != null)
                 {
-                    var evicted = FindEvictedPayments(invoice, pmi, seenTxIds);
+                    var evicted = FindEvictedPaymentsFromIndex(existingByTxId, seenTxIds);
                     if (evicted.Count > 0)
                     {
                         await paymentService.UpdatePayments(evicted);
@@ -125,18 +144,24 @@ public class DecredListener(
     // Fetches what the wallet received on the given addresses, keyed by address.
     // dcrwallet walks its whole transaction history for each
     // listaddresstransactions call, so all addresses go in one request rather
-    // than one request per invoice. Returns isComplete=true when the address-scoped
-    // call succeeded, and false when it fell back to the truncated listtransactions window.
+    // than one request per invoice. Returns isComplete=true only when every
+    // address-scoped chunk returned a non-null reply, and false if any chunk
+    // returned null or fell back to the truncated listtransactions window.
     internal static async Task<(ILookup<string, ListTransactionsEntry> Received, bool IsComplete)> GetReceivedByAddress(
         JsonRpcClient walletClient, string[] addresses, CancellationToken cancellationToken)
     {
         var received = new List<ListTransactionsEntry>();
         try
         {
+            var isComplete = true;
             foreach (var chunk in addresses.Chunk(AddressesPerRequest))
             {
                 var txs = await walletClient.ListAddressTransactionsAsync(chunk, cancellationToken);
-                if (txs == null) continue;
+                if (txs == null)
+                {
+                    isComplete = false;
+                    continue;
+                }
 
                 // The reply lists every output of each matching transaction, so
                 // a transaction paying addresses in two chunks comes back in
@@ -145,7 +170,7 @@ public class DecredListener(
                 received.AddRange(txs.Where(t =>
                     t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
             }
-            return (received.ToLookup(t => t.Address!), true);
+            return (received.ToLookup(t => t.Address!), isComplete);
         }
         catch (JsonRpcException)
         {
@@ -161,36 +186,65 @@ public class DecredListener(
         }
     }
 
-    internal static List<PaymentEntity> FindEvictedPayments(
-        InvoiceEntity invoice, PaymentMethodId pmi, ISet<string> seenTxIds)
+    static Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> IndexPaymentsByTxId(
+        InvoiceEntity invoice, PaymentMethodId pmi)
     {
-        var evicted = new List<PaymentEntity>();
-        foreach (var payment in invoice.GetPayments(true))
+        var map = new Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)>();
+        foreach (var payment in invoice.GetPayments(false))
         {
             if (payment.PaymentMethodId != pmi)
                 continue;
-            var txId = payment.Details?.ToObject<DecredLikePaymentData>()?.TransactionId;
-            if (!string.IsNullOrEmpty(txId) && !seenTxIds.Contains(txId))
+            var data = payment.Details?.ToObject<DecredLikePaymentData>();
+            if (!string.IsNullOrEmpty(data?.TransactionId))
+                map.TryAdd(data.TransactionId, (payment, data));
+        }
+        return map;
+    }
+
+    static List<PaymentEntity> FindEvictedPaymentsFromIndex(
+        Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> indexed,
+        ISet<string> seenTxIds)
+    {
+        var evicted = new List<PaymentEntity>();
+        foreach (var (txId, entry) in indexed)
+        {
+            if (!entry.Entity.Accounted)
+                continue;
+            if (!seenTxIds.Contains(txId))
             {
-                payment.Status = PaymentStatus.Unaccounted;
-                evicted.Add(payment);
+                entry.Entity.Status = PaymentStatus.Unaccounted;
+                evicted.Add(entry.Entity);
             }
         }
         return evicted;
     }
 
+    internal static List<PaymentEntity> FindEvictedPayments(
+        InvoiceEntity invoice, PaymentMethodId pmi, ISet<string> seenTxIds)
+    {
+        return FindEvictedPaymentsFromIndex(IndexPaymentsByTxId(invoice, pmi), seenTxIds);
+    }
+
     async Task HandlePaymentData(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
+        string txId, decimal amount, long confirmations, long time)
+    {
+        var prompt = invoice.GetPaymentPrompt(pmi);
+        if (prompt == null) return;
+
+        var requiredConfirmations = DecredPaymentPromptDetails.RequiredConfirmations(
+            prompt.Details?.ToObject<DecredPaymentPromptDetails>(), invoice.SpeedPolicy);
+        var existingByTxId = IndexPaymentsByTxId(invoice, pmi);
+        await HandlePaymentDataCore(cryptoCode, pmi, invoice, prompt, requiredConfirmations,
+            existingByTxId, txId, amount, confirmations, time);
+    }
+
+    async Task HandlePaymentDataCore(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
+        PaymentPrompt prompt, int requiredConfirmations,
+        Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> existingByTxId,
         string txId, decimal amount, long confirmations, long time)
     {
         if (!handlers.TryGetValue(pmi, out var handler))
             return;
-
-        var prompt = invoice.GetPaymentPrompt(pmi);
-        if (prompt == null) return;
-
-        var existing = invoice.GetPayments(false).FirstOrDefault(p =>
-            p.PaymentMethodId == pmi &&
-            p.Details?.ToObject<DecredLikePaymentData>()?.TransactionId == txId);
 
         var paymentData = new DecredLikePaymentData
         {
@@ -199,15 +253,17 @@ public class DecredListener(
             Address = prompt.Destination
         };
 
-        var status = GetPaymentStatus(confirmations, prompt, invoice);
+        var status = GetPaymentStatusForRequiredConfirmations(confirmations, requiredConfirmations);
 
-        if (existing != null)
+        if (existingByTxId.TryGetValue(txId, out var existingEntry))
         {
-            var existingData = existing.Details?.ToObject<DecredLikePaymentData>();
-            if (existingData == null || existingData.ConfirmationCount != confirmations || existing.Status != status)
+            var existing = existingEntry.Entity;
+            var existingData = existingEntry.Data;
+            if (existingData.ConfirmationCount != confirmations || existing.Status != status)
             {
                 existing.Status = status;
                 existing.Details = JToken.FromObject(paymentData);
+                existingByTxId[txId] = (existing, paymentData);
                 await paymentService.UpdatePayments([existing]);
                 EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
             }
@@ -231,6 +287,7 @@ public class DecredListener(
         var payment = await paymentService.AddPayment(newPayment);
         if (payment != null)
         {
+            existingByTxId[txId] = (payment, paymentData);
             // Notify BTCPayServer that a payment was received so it updates the invoice status
             var updatedInvoice = payment.InvoiceEntity ?? await invoiceRepository.GetInvoice(invoice.Id);
             EventAggregator.Publish(new InvoiceEvent(updatedInvoice, InvoiceEvent.ReceivedPayment)
@@ -245,12 +302,17 @@ public class DecredListener(
 
     internal static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)
     {
-        if (confirmations < 0)
-            return PaymentStatus.Unaccounted;
-
         var promptDetails = prompt.Details?.ToObject<DecredPaymentPromptDetails>();
         var requiredConfirmations =
             DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, invoice.SpeedPolicy);
+
+        return GetPaymentStatusForRequiredConfirmations(confirmations, requiredConfirmations);
+    }
+
+    static PaymentStatus GetPaymentStatusForRequiredConfirmations(long confirmations, int requiredConfirmations)
+    {
+        if (confirmations < 0)
+            return PaymentStatus.Unaccounted;
 
         return confirmations >= requiredConfirmations
             ? PaymentStatus.Settled

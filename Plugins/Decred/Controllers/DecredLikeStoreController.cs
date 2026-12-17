@@ -29,7 +29,8 @@ public class DecredLikeStoreController(
     PaymentMethodHandlerDictionary handlers,
     StoreRepository storeRepo,
     IAuthorizationService authorizationService,
-    ILogger<DecredLikeStoreController> logger) : Controller
+    ILogger<DecredLikeStoreController> logger,
+    IDecredAccountAssignmentStore? accountStore = null) : Controller
 {
     const string ReceiveAddressTempDataKey = "DecredReceiveAddress";
 
@@ -74,11 +75,12 @@ public class DecredLikeStoreController(
             ?? new DecredPaymentPromptDetails();
 
         var isServerAdmin = await IsServerAdminAsync();
+        var configuredAccount = await GetConfiguredAccountAsync(cryptoCode);
         var model = new DecredStoreViewModel
         {
             CryptoCode = cryptoCode,
             Enabled = enabled,
-            AccountName = DecredPaymentPromptDetails.NormalizeAccountName(config.AccountName),
+            AccountName = configuredAccount,
             InvoiceSettledConfirmationThreshold = config.InvoiceSettledConfirmationThreshold,
             IsServerAdmin = isServerAdmin,
             GeneratedReceiveAddress = TempData?[ReceiveAddressTempDataKey] as string
@@ -99,7 +101,7 @@ public class DecredLikeStoreController(
             return NotFound();
 
         var isServerAdmin = await IsServerAdminAsync();
-        var existingAccount = GetConfiguredAccount(cryptoCode);
+        var existingAccount = await GetConfiguredAccountAsync(cryptoCode);
 
         // min="0" on the input is only a hint to the browser.
         if (model.InvoiceSettledConfirmationThreshold < 0)
@@ -138,6 +140,9 @@ public class DecredLikeStoreController(
         };
 
         StoreData.SetPaymentMethodConfig(pmi, JObject.FromObject(promptDetails));
+
+        if (isServerAdmin && accountStore != null)
+            await accountStore.SetAssignedAccountAsync(StoreData.Id, cryptoCode, accountName);
 
         await storeRepo.UpdateStore(StoreData);
 
@@ -187,7 +192,7 @@ public class DecredLikeStoreController(
         if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
-        var account = GetConfiguredAccount(cryptoCode);
+        var account = await GetConfiguredAccountAsync(cryptoCode);
         try
         {
             var address = await walletClient.GetNewAddressAsync(account);
@@ -226,7 +231,7 @@ public class DecredLikeStoreController(
         var model = new DecredWalletSendViewModel
         {
             CryptoCode = cryptoCode,
-            AccountName = GetConfiguredAccount(cryptoCode)
+            AccountName = await GetConfiguredAccountAsync(cryptoCode)
         };
         await PopulateBalance(walletClient, model, HttpContext.RequestAborted);
 
@@ -243,7 +248,7 @@ public class DecredLikeStoreController(
 
         model.CryptoCode = cryptoCode;
         // The source account comes from the store configuration, never from the form.
-        model.AccountName = GetConfiguredAccount(cryptoCode);
+        model.AccountName = await GetConfiguredAccountAsync(cryptoCode);
 
         // Refresh balance for the view.
         await PopulateBalance(walletClient, model, HttpContext.RequestAborted);
@@ -312,8 +317,14 @@ public class DecredLikeStoreController(
         }
     }
 
-    string GetConfiguredAccount(string cryptoCode)
+    async Task<string> GetConfiguredAccountAsync(string cryptoCode)
     {
+        if (accountStore != null)
+        {
+            var assigned = await accountStore.GetAssignedAccountAsync(StoreData.Id, cryptoCode);
+            if (!string.IsNullOrEmpty(assigned))
+                return DecredPaymentPromptDetails.NormalizeAccountName(assigned);
+        }
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
         var config = StoreData.GetPaymentMethodConfig<DecredPaymentPromptDetails>(pmi, handlers);
         return DecredPaymentPromptDetails.NormalizeAccountName(config?.AccountName);

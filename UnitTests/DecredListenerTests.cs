@@ -177,4 +177,19 @@ public static class DecredListenerTests
         Assert.False(fbRes.Item2, "listtransactions fallback must report isComplete=false");
         Assert.Equal(1, fbRes.Item1["DsAddr1"].Count());
     }
+
+    [UnitTest]
+    public static async Task GetReceivedByAddress_SetsIsCompleteFalseWhenAnyChunkReturnsNull()
+    {
+        var method = typeof(DecredListener).GetMethod(
+            "GetReceivedByAddress", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+
+        var nullHandler = new StubHttpMessageHandler(_ =>
+            StubHttpMessageHandler.JsonResponse("""{"result":null,"error":null}"""));
+        var nullClient = new JsonRpcClient(new Uri("https://127.0.0.1:9110"), new HttpClient(nullHandler));
+        var res = await (Task<(ILookup<string, ListTransactionsEntry>, bool)>)method.Invoke(
+            null, [nullClient, new[] { "DsAddr1" }, CancellationToken.None]);
+        Assert.False(res.Item2, "null listaddresstransactions result must report isComplete=false");
+    }
 }

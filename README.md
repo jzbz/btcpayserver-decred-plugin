@@ -68,18 +68,18 @@ Set these environment variables on your BTCPay Server instance:
 |---|---|---|
 | `BTCPAY_DCR_WALLET_URI` | `dcrwallet` JSON-RPC endpoint (`https://` required when pinning a cert) | `https://dcrwallet:9110` |
 | `BTCPAY_DCR_RPC_USERNAME` | RPC username | `btcpay` |
-| `BTCPAY_DCR_RPC_PASSWORD` | RPC password | `strong-rpc-password` |
+| `BTCPAY_DCR_RPC_PASSWORD` | RPC password (required in `.env` for Docker compose; no default) | `strong-rpc-password` |
 | `BTCPAY_DCR_RPC_CERT` | Optional path to `dcrwallet`'s `rpc.cert`; pins TLS validation to that certificate (fails closed if missing or paired with a non-`https://` URI) | `/etc/dcrwallet/rpc.cert` |
 
 Then install the plugin DLL by placing it in BTCPay Server's `Plugins` directory and restarting.
 
 ## Using dcrctl
 
-The Docker container includes `dcrctl` for direct wallet management. Run commands via `docker exec` (substituting your configured `BTCPAY_DCR_RPC_USERNAME` / `BTCPAY_DCR_RPC_PASSWORD` if changed from the defaults):
+The Docker container includes `dcrctl` for direct wallet management. Run commands via `docker exec` (substituting your configured `BTCPAY_DCR_RPC_USERNAME` and `BTCPAY_DCR_RPC_PASSWORD`):
 
 ```bash
 # Shorthand for running dcrctl against dcrwallet
-alias dcrctl-wallet="docker exec btcpayserver_dcrwallet dcrctl --wallet --rpcuser=btcpay --rpcpass=btcpay"
+alias dcrctl-wallet="docker exec btcpayserver_dcrwallet dcrctl --wallet --rpcuser=btcpay --rpcpass=your-rpc-password"
 ```
 
 Common commands:

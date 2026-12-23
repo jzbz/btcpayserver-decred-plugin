@@ -1,0 +1,269 @@
+# Release workflow (offline two-signature model):
+#
+#   1. Maintainer signs and pushes a `v*` tag on a verified commit SHA (`git tag -s`).
+#      This workflow NEVER creates tags and NEVER publishes releases.
+#   2. CI builds and runs the offline unit test suite on .NET 10, publishes the
+#      plugin, and packs `BTCPayServer.Plugins.Decred.btcpay` + `.btcpay.json`
+#      using `BTCPayServer.PluginPacker`, using only GitHub-owned actions pinned
+#      to full commit SHAs.
+#   3. On `v*` tags, the `release` job writes one `SHA256SUMS` covering both
+#      plugin files, attests build provenance, and uploads everything to a DRAFT
+#      GitHub Release (`--verify-tag --draft`). On `workflow_dispatch` with a
+#      non-tag ref, builds run as a dry run without touching GitHub Releases.
+#   4. Maintainer downloads `SHA256SUMS`, verifies digests match the draft assets,
+#      signs offline (`gpg --detach-sign --armor SHA256SUMS`), uploads
+#      `SHA256SUMS.asc` without `--clobber`, stranger-verifies, and publishes.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit for dry-run build (never creates a release for non-tag refs)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve commit
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve ref and tag
+        id: resolve
+        env:
+          INPUT_REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          tag=""
+          if tagged="$(git rev-parse -q --verify "refs/tags/${INPUT_REF}^{commit}" 2>/dev/null)"; then
+            if [ "$tagged" != "$head" ]; then
+              echo "::error::${INPUT_REF} names ${tagged}, but checkout is ${head}"
+              exit 1
+            fi
+            tag="$INPUT_REF"
+          fi
+          printf 'sha=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build, test, and pack plugin (.NET 10)
+    needs: [resolve]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build solution
+        run: dotnet build btcpay-decred-plugin.sln -c Release -p:AllowMissingPrunePackageData=true
+
+      - name: Run unit tests
+        run: dotnet run --no-build --project UnitTests/BTCPayServer.Plugins.Decred.UnitTests.csproj -c Release
+
+      - name: Publish and pack plugin
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          publish_dir="${RUNNER_TEMP}/plugin-publish"
+          pack_dir="${RUNNER_TEMP}/plugin-pack"
+          rm -rf "$publish_dir" "$pack_dir" dist
+          mkdir -p dist
+
+          dotnet publish Plugins/Decred/BTCPayServer.Plugins.Decred.csproj \
+            -c Release \
+            -p:AllowMissingPrunePackageData=true \
+            -o "$publish_dir"
+
+          dotnet run \
+            --project submodules/btcpayserver/BTCPayServer.PluginPacker/BTCPayServer.PluginPacker.csproj \
+            -c Release \
+            -p:AllowMissingPrunePackageData=true \
+            -- "$publish_dir" BTCPayServer.Plugins.Decred "$pack_dir"
+
+          btcpay_json="$(find "$pack_dir/BTCPayServer.Plugins.Decred" -maxdepth 2 -name 'BTCPayServer.Plugins.Decred.btcpay.json' -print -quit)"
+          if [ -z "$btcpay_json" ]; then
+            echo "::error::PluginPacker did not produce BTCPayServer.Plugins.Decred.btcpay.json"
+            exit 1
+          fi
+          ver_dir="$(dirname "$btcpay_json")"
+          packed_ver="$(jq -r '.Version' "$btcpay_json")"
+
+          if [ -n "$RELEASE_TAG" ]; then
+            tag_ver="${RELEASE_TAG#v}"
+            if [ "$packed_ver" != "$tag_ver" ]; then
+              echo "::error::Tag ${RELEASE_TAG} does not match packed plugin Version ${packed_ver}"
+              exit 1
+            fi
+          fi
+
+          cp "$ver_dir/BTCPayServer.Plugins.Decred.btcpay" dist/
+          cp "$ver_dir/BTCPayServer.Plugins.Decred.btcpay.json" dist/
+          ls -lh dist/
+          cat dist/BTCPayServer.Plugins.Decred.btcpay.json
+          echo
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-dist
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create draft release with SHA256SUMS
+    needs: [resolve, build]
+    if: >-
+      !cancelled()
+      && needs.resolve.outputs.tag != ''
+      && startsWith(needs.resolve.outputs.tag, 'v')
+      && needs.build.result == 'success'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin-dist
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t files < <(
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%P\n' | LC_ALL=C sort
+          )
+          if [ "${#files[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 plugin files, found ${#files[@]}: ${files[*]}"
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          echo "--- SHA256SUMS ---"
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/BTCPayServer.Plugins.Decred.btcpay*"
+
+      - name: Upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ needs.resolve.outputs.sha }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" \
+            -H 'Accept: application/vnd.github.sha')" || {
+            echo "::error::Could not find commit for tag $RELEASE_TAG"
+            exit 1
+          }
+          if [ "$tagged" != "$BUILD_SHA" ]; then
+            echo "::error::$RELEASE_TAG names $tagged, but these files were built from $BUILD_SHA"
+            exit 1
+          fi
+
+          cd dist
+          mapfile -t files < <(
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%P\n' | LC_ALL=C sort
+          )
+
+          ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | .id')" || {
+            echo "::error::Could not list releases"
+            exit 1
+          }
+          marker="<!-- built from $BUILD_SHA -->"
+          count="$(grep -c . <<<"$ids" || true)"
+          case "$count" in
+          0)
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --draft \
+              --title "$RELEASE_TAG" \
+              --notes "$marker" \
+              --generate-notes
+            state="$(printf 'true\n%s' "$BUILD_SHA")"
+            ;;
+          1)
+            state="$(gh api "repos/$GITHUB_REPOSITORY/releases/$ids" \
+              --jq '(.draft | tostring),
+                ((.body // "" | capture("<!-- built from (?<sha>[0-9a-f]{40}) -->") | .sha) // ""),
+                .assets[].name')" || {
+              echo "::error::Could not read release $RELEASE_TAG"
+              exit 1
+            }
+            ;;
+          *)
+            echo "::error::$RELEASE_TAG has $count releases"
+            exit 1
+            ;;
+          esac
+
+          draft="$(sed -n 1p <<<"$state")"
+          built="$(sed -n 2p <<<"$state")"
+          assets="$(tail -n +3 <<<"$state")"
+
+          if [ "$draft" != true ]; then
+            echo "::error::$RELEASE_TAG is already published; refusing to replace assets"
+            exit 1
+          fi
+          if grep -qx 'SHA256SUMS.asc' <<<"$assets"; then
+            echo "::error::$RELEASE_TAG already has SHA256SUMS.asc; delete signature before replacing assets"
+            exit 1
+          fi
+
+          gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+          if [ "$built" != "$BUILD_SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/$ids" --jq '.body // ""' > notes.md || exit 1
+            if grep -q '<!-- built from [0-9a-f]\{40\} -->' notes.md; then
+              sed -i "s/<!-- built from [0-9a-f]\{40\} -->/$marker/" notes.md
+            else
+              printf '%s\n\n%s\n' "$marker" "$(cat notes.md)" > notes.new && mv notes.new notes.md
+            fi
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          fi
+
+          {
+            echo "## Draft release $RELEASE_TAG ready for offline signature"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

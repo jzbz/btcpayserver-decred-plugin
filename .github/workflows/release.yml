@@ -119,7 +119,11 @@ jobs:
 
           if [ -n "$RELEASE_TAG" ]; then
             tag_ver="${RELEASE_TAG#v}"
-            if [ "$packed_ver" != "$tag_ver" ]; then
+            expected_ver="$tag_ver"
+            if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              expected_ver="${tag_ver}.0"
+            fi
+            if [ "$packed_ver" != "$tag_ver" ] && [ "$packed_ver" != "$expected_ver" ]; then
               echo "::error::Tag ${RELEASE_TAG} does not match packed plugin Version ${packed_ver}"
               exit 1
             fi

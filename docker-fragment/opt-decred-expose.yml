@@ -1,11 +1,12 @@
-# Optional fragment to expose Decred RPC port for debugging.
-# Place in: docker-compose-generator/docker-fragments/opt-decred-expose.yml
-
-version: "3"
+# Optional custom fragment to expose Decred RPC port on host loopback for debugging.
+# Copy to:
+#   $BTCPAY_BASE_DIRECTORY/btcpayserver-docker/docker-compose-generator/docker-fragments/opt-decred-expose.custom.yml
+# Enable with:
+#   btcpay-fragments add opt-decred-expose.custom
 
 services:
   dcrwallet:
     ports:
       - "127.0.0.1:9110:9110"
 required:
-  - "decred"
+  - "decred.custom"

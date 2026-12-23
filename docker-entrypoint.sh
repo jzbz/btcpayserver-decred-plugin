@@ -15,17 +15,22 @@ for arg in "$@"; do
     esac
 done
 
-nl='
-'
-for var in BTCPAY_DCR_RPC_USERNAME BTCPAY_DCR_RPC_PASSWORD BTCPAY_DCR_WALLET_PASSPHRASE; do
-    eval "val=\${$var:-}"
-    case "$val" in
-        *"$nl"*)
-            printf 'docker-entrypoint: %s must not contain newlines\n' "$var" >&2
-            exit 1
-            ;;
-    esac
-done
+escape_ini_string() {
+    # go-flags parses quoted INI values with Go's strconv.Unquote. Escape
+    # backslashes, quotes, tabs, CR, and LF so arbitrary credentials and
+    # passphrases (including whitespace, quotes, and newlines) round-trip
+    # verbatim without INI injection.
+    printf '%s' "$1" | sed -z 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g; s/\n/\\n/g'
+}
+
+if [ -n "${BTCPAY_DCR_RPC_USERNAME:-}" ] && [ -z "${BTCPAY_DCR_RPC_PASSWORD:-}" ]; then
+    printf 'docker-entrypoint: BTCPAY_DCR_RPC_PASSWORD must be set when BTCPAY_DCR_RPC_USERNAME is set\n' >&2
+    exit 1
+fi
+if [ -n "${BTCPAY_DCR_RPC_PASSWORD:-}" ] && [ -z "${BTCPAY_DCR_RPC_USERNAME:-}" ]; then
+    printf 'docker-entrypoint: BTCPAY_DCR_RPC_USERNAME must be set when BTCPAY_DCR_RPC_PASSWORD is set\n' >&2
+    exit 1
+fi
 
 # When credentials or passphrase are supplied via environment variables, write
 # them into a 0600 runtime config file so they never appear in CLI argv.
@@ -40,20 +45,24 @@ if [ -n "${BTCPAY_DCR_WALLET_PASSPHRASE:-}" ] || \
     : > "$runtime_conf"
     if [ -f "$base_conf" ]; then
         cat "$base_conf" > "$runtime_conf"
-        printf '\n' >> "$runtime_conf"
     fi
+    printf '\n[Application Options]\n' >> "$runtime_conf"
     if [ -n "${BTCPAY_DCR_RPC_USERNAME:-}" ]; then
-        printf 'username=%s\n' "$BTCPAY_DCR_RPC_USERNAME" >> "$runtime_conf"
+        rpc_user="$(escape_ini_string "$BTCPAY_DCR_RPC_USERNAME")"
+        printf 'username="%s"\n' "$rpc_user" >> "$runtime_conf"
     fi
     if [ -n "${BTCPAY_DCR_RPC_PASSWORD:-}" ]; then
-        printf 'password=%s\n' "$BTCPAY_DCR_RPC_PASSWORD" >> "$runtime_conf"
+        rpc_pass="$(escape_ini_string "$BTCPAY_DCR_RPC_PASSWORD")"
+        printf 'password="%s"\n' "$rpc_pass" >> "$runtime_conf"
     fi
     if [ -n "${BTCPAY_DCR_WALLET_PASSPHRASE:-}" ]; then
-        printf 'pass=%s\n' "$BTCPAY_DCR_WALLET_PASSPHRASE" >> "$runtime_conf"
+        wallet_pass="$(escape_ini_string "$BTCPAY_DCR_WALLET_PASSPHRASE")"
+        printf 'pass="%s"\n' "$wallet_pass" >> "$runtime_conf"
     fi
     umask "$old_umask"
 
-    unset BTCPAY_DCR_WALLET_PASSPHRASE BTCPAY_DCR_RPC_USERNAME BTCPAY_DCR_RPC_PASSWORD
+    unset BTCPAY_DCR_WALLET_PASSPHRASE BTCPAY_DCR_RPC_USERNAME BTCPAY_DCR_RPC_PASSWORD \
+          rpc_user rpc_pass wallet_pass
     shift
     exec dcrwallet --configfile="$runtime_conf" "$@"
 fi

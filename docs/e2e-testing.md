@@ -42,7 +42,7 @@ dcrctl --simnet -s 127.0.0.1:19561 -u user -P pass \
 ## 3. Clone, build, and run unit tests
 
 ```bash
-git clone --recursive https://github.com/decred/btcpayserver-decred-plugin.git
+git clone --recursive https://github.com/jzbz/btcpayserver-decred-plugin.git
 cd btcpayserver-decred-plugin
 
 # Build the solution and run offline unit tests first

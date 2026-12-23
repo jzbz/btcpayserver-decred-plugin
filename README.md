@@ -17,43 +17,70 @@ If you don't have BTCPay Server yet, follow the [official deployment guide](http
 
 If you already run BTCPay Server via [btcpayserver-docker](https://github.com/btcpayserver/btcpayserver-docker):
 
-1. SSH into your BTCPay Server host.
+1. SSH into your BTCPay Server host as `root` (with `/etc/profile.d/btcpay-env.sh` loaded).
 
 2. Create the wallet. This only needs to be done once:
 
    ```bash
    cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
    docker run -it --rm -v generated_dcr_wallet:/root/.dcrwallet \
-     "${BTCPAY_DCR_IMAGE:-ghcr.io/decred/decred:2.1.7}" dcrwallet --create
+     "${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}" dcrwallet --create
    ```
 
    Set a passphrase and **save the seed phrase** — this is the wallet backup. To restore an existing wallet, answer "yes" when asked if you have an existing seed.
 
    Each invoice reserves a fresh address past the wallet's gap limit, so when restoring from seed pass a raised gap limit (the compose fragment runs the wallet with `--gaplimit=200`) or funds received on later addresses will not be discovered.
 
-3. Configure credentials and start the wallet. The wallet passphrase (and any custom RPC credentials) must be written to the deployment's `.env` file — not just exported — so `dcrwallet` can unlock on every start. `btcpay-setup.sh` persists only its own known variables, but it re-reads `$BTCPAY_BASE_DIRECTORY/.env` on every (re)start:
+3. Install this fork's custom Docker Compose fragment as `decred.custom.yml` (`*.custom.yml` is git-ignored by `btcpayserver-docker`, so `btcpay-update.sh` will not overwrite or conflict with it):
 
    ```bash
-   cat <<'EOF' >> "$BTCPAY_BASE_DIRECTORY/.env"
-   BTCPAY_DCR_WALLET_PASSPHRASE=your-wallet-passphrase
+   cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
+   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/master/docker-fragment/decred.yml \
+     -o docker-compose-generator/docker-fragments/decred.custom.yml
+   ```
+
+   Create two `0600` credential files alongside `$BTCPAY_BASE_DIRECTORY/.env`. Keeping them outside `.env` prevents `btcpay-setup.sh` and `btcpay-update.sh` from wiping them (both scripts rewrite `.env` from their own variable allowlist), and separating the wallet passphrase ensures the `btcpayserver` container never receives it:
+
+   ```bash
+   (
+     umask 077
+     cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-rpc"
    BTCPAY_DCR_RPC_USERNAME=btcpay
    BTCPAY_DCR_RPC_PASSWORD=change-me-to-a-strong-password
    EOF
-   export BTCPAYGEN_CRYPTO2=dcr
-   . btcpay-setup.sh -i
+     cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-wallet"
+   BTCPAY_DCR_WALLET_PASSPHRASE=your-wallet-passphrase
+   EOF
+   )
    ```
 
-   Use the exact passphrase you set in step 2, and avoid `$`, backticks, or quotes in `.env` values (they break shell/compose interpolation). The container entrypoint writes the RPC credentials and wallet passphrase into a `0600` config file so secrets are never passed on the command line.
+   Use the exact passphrase you set in step 2. Because `env_file` values are not shell-expanded, `$` and backticks are safe; if a value contains spaces, `#`, quotes, or leading/trailing whitespace, wrap it in single quotes (`'...'`) per Docker Compose `env_file` syntax. The container entrypoint writes Go-quoted INI values under `[Application Options]` into a `0600` runtime config file so secrets never appear in process arguments.
 
-   This starts a `dcrwallet` container in SPV mode alongside your existing stack and syncs headers and blocks from the Decred P2P network.
+4. Enable the custom fragment and apply the stack:
 
-   By default this pulls the official `ghcr.io/decred/decred:2.1.7` image. To use a different build (e.g. a fork's image), `export BTCPAY_DCR_IMAGE=ghcr.io/<owner>/decred:2.1.7` before running setup — it is also honored by the wallet-creation command above.
+   ```bash
+   btcpay-fragments add decred.custom
+   ```
 
-4. Install the plugin from your BTCPay Server admin panel under **Server Settings > Plugins**. Search for "Decred" and click **Install**.
+   > **Note:** Do **not** set `BTCPAYGEN_CRYPTO*=dcr` alongside `decred.custom` — stock `btcpayserver-docker`'s built-in `decred.yml` still points at an older image with hardcoded credentials and no `--gaplimit=200`. If you previously enabled upstream `dcr`, remove it from `BTCPAYGEN_CRYPTO*` or run `btcpay-fragments exclude decred` before adding `decred.custom`.
+   >
+   > On a brand-new server before the first `btcpay-setup.sh` run (before `btcpay-fragments` has a saved profile), select it via:
+   > ```bash
+   > export BTCPAYGEN_ADDITIONAL_FRAGMENTS="${BTCPAYGEN_ADDITIONAL_FRAGMENTS:+${BTCPAYGEN_ADDITIONAL_FRAGMENTS};}decred.custom"
+   > . ./btcpay-setup.sh -i
+   > ```
 
-5. Open **Wallets > Decred** in your store's sidebar to check the sync status, enable DCR payments, and optionally create or assign a dedicated `dcrwallet` account for the store. Once `dcrwallet` is synced, the store is ready to accept DCR.
+   This starts a `dcrwallet` container in SPV mode using `ghcr.io/jzbz/decred:2.1.7` alongside your existing stack and syncs headers and blocks from the Decred P2P network. To use a different image permanently, edit `image:` in `decred.custom.yml` (or export `BTCPAY_DCR_IMAGE` before running setup/update).
 
-6. Create an invoice and select Decred as the payment method. Server administrators can use the **Receive** and **Send** actions on the **Wallets > Decred** page (or **Wallets > Decred > Send**) to manage wallet funds.
+5. Install the plugin from [GitHub Releases](https://github.com/jzbz/btcpayserver-decred-plugin/releases/latest):
+
+   - Download `BTCPayServer.Plugins.Decred.btcpay` (and verify `SHA256SUMS` with `SHA256SUMS.asc`).
+   - In your BTCPay Server admin panel, open **Server Settings > Plugins**, use **Upload Plugin** to upload `BTCPayServer.Plugins.Decred.btcpay`, and restart BTCPay Server when prompted.
+   - Do not install the older unlisted `1.0.1` `decred-plugin` entry from Plugin Builder; that build tracks an older repository and does not include this fork's changes.
+
+6. Open **Wallets > Decred** in your store's sidebar to check the sync status, enable DCR payments, and optionally create or assign a dedicated `dcrwallet` account for the store. Once `dcrwallet` is synced, the store is ready to accept DCR.
+
+7. Create an invoice and select Decred as the payment method. Server administrators can use the **Receive** and **Send** actions on the **Wallets > Decred** page (or **Wallets > Decred > Send**) to manage wallet funds.
 
 ### Manual deployment
 
@@ -68,7 +95,7 @@ Set these environment variables on your BTCPay Server instance:
 |---|---|---|
 | `BTCPAY_DCR_WALLET_URI` | `dcrwallet` JSON-RPC endpoint (`https://` required when pinning a cert) | `https://dcrwallet:9110` |
 | `BTCPAY_DCR_RPC_USERNAME` | RPC username | `btcpay` |
-| `BTCPAY_DCR_RPC_PASSWORD` | RPC password (required in `.env` for Docker compose; no default) | `strong-rpc-password` |
+| `BTCPAY_DCR_RPC_PASSWORD` | RPC password (required; configured in `.env.decred-rpc` for Docker compose; no default) | `strong-rpc-password` |
 | `BTCPAY_DCR_RPC_CERT` | Optional path to `dcrwallet`'s `rpc.cert`; pins TLS validation to that certificate (fails closed if missing or paired with a non-`https://` URI) | `/etc/dcrwallet/rpc.cert` |
 
 Then install the plugin DLL by placing it in BTCPay Server's `Plugins` directory and restarting.
@@ -100,10 +127,10 @@ dcrctl-wallet rescanwallet
 
 ## Docker image
 
-The Docker image (`Dockerfile.decred`, based on `debian:trixie-slim`) packages `dcrwallet` and `dcrctl` from official Decred releases (`2.1.7`), verifying both the release manifest PGP signature (`decred-release-key.asc`) and SHA-256 checksums before extracting binaries.
+The Docker image (`Dockerfile.decred`, based on `debian:trixie-slim`, published at `ghcr.io/jzbz/decred:2.1.7`) packages `dcrwallet` and `dcrctl` from official Decred releases (`2.1.7`), verifying both the release manifest PGP signature (`decred-release-key.asc`) and SHA-256 checksums before extracting binaries.
 
-- `docker-entrypoint.sh` writes runtime RPC credentials and wallet unlock settings to a `0600` config file instead of passing secrets via command-line arguments.
-- `docker-fragment/` contains the Compose fragments and crypto definition entry for `btcpayserver-docker` (`decred.yml`, `opt-decred-expose.yml`, and `crypto-definitions-entry.json`).
+- `docker-entrypoint.sh` writes Go-quoted runtime RPC credentials and wallet unlock settings under `[Application Options]` to a `0600` config file instead of passing secrets via command-line arguments.
+- `docker-fragment/` contains the custom Compose fragments (`decred.yml`, `opt-decred-expose.yml`) and reference `crypto-definitions-entry.json` for `btcpayserver-docker`.
 
 ## Development
 
@@ -114,7 +141,7 @@ The Docker image (`Dockerfile.decred`, based on `debian:trixie-slim`) packages `
 ### Building and running unit tests
 
 ```bash
-git clone --recursive https://github.com/decred/btcpayserver-decred-plugin.git
+git clone --recursive https://github.com/jzbz/btcpayserver-decred-plugin.git
 cd btcpayserver-decred-plugin
 
 # Build the plugin, unit tests, and integration harness

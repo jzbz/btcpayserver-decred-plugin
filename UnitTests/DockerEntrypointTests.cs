@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 
 namespace BTCPayServer.Plugins.Decred.UnitTests;
 
@@ -78,9 +80,136 @@ public static class DockerEntrypointTests
 
             Assert.Equal("600", File.ReadAllText(modeOut).Trim(), "Runtime config must have 0600 permissions");
             var conf = File.ReadAllText(confCopy);
-            Assert.Contains("username=customuser", conf);
-            Assert.Contains("password=s3cr3t-rpc-pass", conf);
-            Assert.Contains("pass=wallet-unlock-secret", conf);
+            Assert.Contains("[Application Options]", conf);
+            Assert.Contains("username=\"customuser\"", conf);
+            Assert.Contains("password=\"s3cr3t-rpc-pass\"", conf);
+            Assert.Contains("pass=\"wallet-unlock-secret\"", conf);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [UnitTest]
+    public static void Entrypoint_EscapesSpecialCharactersAndResetsIniSection()
+    {
+        var root = FindRepoRoot();
+        var entrypoint = Path.Combine(root, "docker-entrypoint.sh");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dcr-ep-esc-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var stubBin = Path.Combine(tempDir, "dcrwallet");
+            var confCopy = Path.Combine(tempDir, "conf-copy.txt");
+            var runtimeConf = Path.Combine(tempDir, "runtime.conf");
+            var baseConf = Path.Combine(tempDir, "dcrwallet.conf");
+
+            File.WriteAllText(stubBin, $"""
+                #!/bin/sh
+                cp "{runtimeConf}" "{confCopy}" 2>/dev/null || true
+                """);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stubBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            // End base config inside a different section without a trailing newline.
+            File.WriteAllText(baseConf, "[Other Section]\ndebuglevel=warn");
+
+            var trickyValues = new[]
+            {
+                "ordinary",
+                " leading and trailing ",
+                "\"quoted\"",
+                "back\\slash",
+                "$dollar; `not a command`",
+                "line one\nline two\n",
+                "tabs\tand\rreturns",
+                "fmt%s%%-n",
+                "pässwörd-€"
+            };
+
+            foreach (var secret in trickyValues)
+            {
+                var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --spv")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+                psi.Environment["DCRWALLET_CONFIG_FILE"] = baseConf;
+                psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
+                psi.Environment["BTCPAY_DCR_RPC_USERNAME"] = secret;
+                psi.Environment["BTCPAY_DCR_RPC_PASSWORD"] = secret;
+                psi.Environment["BTCPAY_DCR_WALLET_PASSPHRASE"] = secret;
+
+                using var proc = Process.Start(psi)!;
+                var stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(5000);
+                Assert.Equal(0, proc.ExitCode, $"Entrypoint failed for secret <{secret}>: {stderr}");
+
+                var lines = File.ReadAllLines(confCopy);
+                Assert.Equal("[Other Section]", lines[0]);
+                Assert.Equal("debuglevel=warn", lines[1]);
+
+                var sectionIdx = Array.IndexOf(lines, "[Application Options]");
+                Assert.True(sectionIdx >= 2, "Entrypoint must emit [Application Options] on its own line after base config");
+
+                var emitted = lines.Skip(sectionIdx + 1).Where(l => !string.IsNullOrEmpty(l)).ToArray();
+                Assert.Equal(3, emitted.Length, "Must emit exactly username, password, and pass lines (no INI injection)");
+
+                Assert.True(emitted[0].StartsWith("username=", StringComparison.Ordinal));
+                Assert.True(emitted[1].StartsWith("password=", StringComparison.Ordinal));
+                Assert.True(emitted[2].StartsWith("pass=", StringComparison.Ordinal));
+
+                Assert.Equal(secret, JsonSerializer.Deserialize<string>(emitted[0]["username=".Length..]));
+                Assert.Equal(secret, JsonSerializer.Deserialize<string>(emitted[1]["password=".Length..]));
+                Assert.Equal(secret, JsonSerializer.Deserialize<string>(emitted[2]["pass=".Length..]));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [UnitTest]
+    public static void Entrypoint_RejectsPartialRpcCredentials()
+    {
+        var root = FindRepoRoot();
+        var entrypoint = Path.Combine(root, "docker-entrypoint.sh");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dcr-ep-partial-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var stubBin = Path.Combine(tempDir, "dcrwallet");
+            File.WriteAllText(stubBin, "#!/bin/sh\nexit 0\n");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stubBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            foreach (var (user, pass) in new[] { ("btcpay", ""), ("", "secret") })
+            {
+                var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --spv")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+                psi.Environment["DCRWALLET_RUNTIME_CONF"] = Path.Combine(tempDir, "runtime.conf");
+                psi.Environment["BTCPAY_DCR_RPC_USERNAME"] = user;
+                psi.Environment["BTCPAY_DCR_RPC_PASSWORD"] = pass;
+                psi.Environment["BTCPAY_DCR_WALLET_PASSPHRASE"] = "wallet-pass";
+
+                using var proc = Process.Start(psi)!;
+                var stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(5000);
+                Assert.True(proc.ExitCode != 0,
+                    $"Partial RPC credentials (user='{user}', pass='{pass}') must fail");
+                Assert.Contains("must be set", stderr);
+            }
         }
         finally
         {
@@ -132,16 +261,31 @@ public static class DockerEntrypointTests
     }
 
     [UnitTest]
-    public static void ComposeFragment_DoesNotPassSecretsInCliArgsAndParameterizesRpcCredentials()
+    public static void ComposeFragment_DoesNotPassSecretsInCliArgsAndSeparatesEnvFiles()
     {
         var root = FindRepoRoot();
         var compose = File.ReadAllText(Path.Combine(root, "docker-fragment", "decred.yml"));
 
         Assert.False(compose.Contains("--pass="), "Compose command must not pass --pass= in CLI argv");
         Assert.False(compose.Contains("--password="), "Compose command must not pass --password= in CLI argv");
-        Assert.Contains("BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}", compose);
-        Assert.Contains("BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}", compose);
         Assert.False(compose.Contains("BTCPAY_DCR_RPC_PASSWORD:-btcpay"),
             "Compose fragment must not provide a weak default RPC password");
+        Assert.False(compose.Contains("ghcr.io/decred/decred"),
+            "Compose fragment must point at the published fork image, not the unpublished decred org image");
+        Assert.Contains("image: ${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}", compose);
+        Assert.Contains("--gaplimit=200", compose);
+
+        var btcpayIdx = compose.IndexOf("  btcpayserver:", StringComparison.Ordinal);
+        Assert.True(btcpayIdx > 0, "Compose fragment must configure the btcpayserver service");
+        var dcrwalletSection = compose[..btcpayIdx];
+        var btcpaySection = compose[btcpayIdx..];
+
+        Assert.Contains("../../.env.decred-rpc", dcrwalletSection);
+        Assert.Contains("../../.env.decred-wallet", dcrwalletSection);
+        Assert.Contains("../../.env.decred-rpc", btcpaySection);
+        Assert.False(btcpaySection.Contains(".env.decred-wallet"),
+            "btcpayserver must not receive the wallet unlock passphrase env file");
+        Assert.False(btcpaySection.Contains("BTCPAY_DCR_WALLET_PASSPHRASE"),
+            "btcpayserver must not receive BTCPAY_DCR_WALLET_PASSPHRASE");
     }
 }

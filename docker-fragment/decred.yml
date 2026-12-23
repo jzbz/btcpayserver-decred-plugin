@@ -1,19 +1,22 @@
-# Docker compose fragment for btcpayserver-docker.
-# Place in: docker-compose-generator/docker-fragments/decred.yml
+# Custom Docker Compose fragment for btcpayserver-docker.
+# Copy to:
+#   $BTCPAY_BASE_DIRECTORY/btcpayserver-docker/docker-compose-generator/docker-fragments/decred.custom.yml
+# Enable with:
+#   btcpay-fragments add decred.custom
 #
 # dcrwallet runs in SPV mode - no dcrd node required.
-
-version: "3"
+# Credentials are loaded from separate 0600 env files alongside .env so
+# btcpay-setup.sh / btcpay-update.sh never overwrite them and btcpayserver
+# never receives the wallet unlock passphrase.
 
 services:
   dcrwallet:
     restart: unless-stopped
     container_name: btcpayserver_dcrwallet
-    image: ${BTCPAY_DCR_IMAGE:-ghcr.io/decred/decred:2.1.7}
-    environment:
-      BTCPAY_DCR_WALLET_PASSPHRASE: ${BTCPAY_DCR_WALLET_PASSPHRASE}
-      BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
-      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}
+    image: ${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}
+    env_file:
+      - ../../.env.decred-rpc
+      - ../../.env.decred-wallet
     command:
       - dcrwallet
       - --spv
@@ -27,10 +30,10 @@ services:
       - "dcr_wallet:/root/.dcrwallet"
 
   btcpayserver:
+    env_file:
+      - ../../.env.decred-rpc
     environment:
       BTCPAY_DCR_WALLET_URI: https://dcrwallet:9110
-      BTCPAY_DCR_RPC_USERNAME: ${BTCPAY_DCR_RPC_USERNAME:-btcpay}
-      BTCPAY_DCR_RPC_PASSWORD: ${BTCPAY_DCR_RPC_PASSWORD:?set BTCPAY_DCR_RPC_PASSWORD in .env}
 
 volumes:
   dcr_wallet:

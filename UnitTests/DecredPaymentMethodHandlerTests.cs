@@ -175,17 +175,21 @@ public static class DecredPaymentMethodHandlerTests
         Assert.True(okCtx.MissingPermission == null);
         Assert.True(okState.IsValid);
 
-        // Negative confirmation threshold is rejected even for server admins
-        var negState = new ModelStateDictionary();
-        var negCtx = new PaymentMethodConfigValidationContext(
-            new StubAuthService(isServerAdmin: true),
-            negState,
-            JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-a", InvoiceSettledConfirmationThreshold = -1 }),
-            user,
-            previousConfig: null,
-            store);
-        await handler.ValidatePaymentMethodConfig(negCtx);
-        Assert.False(negState.IsValid, "Negative confirmation threshold must fail ModelState validation");
+        // Zero and negative confirmation thresholds are rejected even for server admins
+        foreach (var invalidThreshold in new[] { 0, -1 })
+        {
+            var badState = new ModelStateDictionary();
+            var badCtx = new PaymentMethodConfigValidationContext(
+                new StubAuthService(isServerAdmin: true),
+                badState,
+                JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "store-a", InvoiceSettledConfirmationThreshold = invalidThreshold }),
+                user,
+                previousConfig: null,
+                store);
+            await handler.ValidatePaymentMethodConfig(badCtx);
+            Assert.False(badState.IsValid,
+                $"Confirmation threshold {invalidThreshold} must fail ModelState validation");
+        }
 
         // Server admin updating account persists the authoritative assignment
         var adminState = new ModelStateDictionary();

@@ -90,5 +90,22 @@ public static class DecredCheckoutTests
         Assert.Equal<long?>(2L, model.ReceivedConfirmations,
             $"Unaccounted payment must not mask valid payment confirmations (expected 2, got {model.ReceivedConfirmations})");
         Assert.Equal<long?>(6L, model.RequiredConfirmations);
+
+        // HighSpeed and legacy 0-threshold prompts must still require at least 1 confirmation on checkout.
+        invoice.SpeedPolicy = SpeedPolicy.HighSpeed;
+        var highSpeedModel = new CheckoutModel();
+        checkoutExt.ModifyCheckoutModel(new CheckoutModelContext(
+            highSpeedModel, new BTCPayServer.Data.StoreData(), new StoreBlob(), invoice, null, prompt, handler));
+        Assert.Equal<long?>(1L, highSpeedModel.RequiredConfirmations);
+
+        prompt.Details = JObject.FromObject(new DecredPaymentPromptDetails
+        {
+            AccountName = "default",
+            InvoiceSettledConfirmationThreshold = 0
+        });
+        var zeroThresholdModel = new CheckoutModel();
+        checkoutExt.ModifyCheckoutModel(new CheckoutModelContext(
+            zeroThresholdModel, new BTCPayServer.Data.StoreData(), new StoreBlob(), invoice, null, prompt, handler));
+        Assert.Equal<long?>(1L, zeroThresholdModel.RequiredConfirmations);
     }
 }

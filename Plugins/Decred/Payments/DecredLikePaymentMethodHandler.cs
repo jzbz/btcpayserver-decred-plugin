@@ -53,7 +53,9 @@ public class DecredLikePaymentMethodHandler(
         var promptDetails = new DecredPaymentPromptDetails
         {
             AccountName = account,
-            InvoiceSettledConfirmationThreshold = storeConfig.InvoiceSettledConfirmationThreshold
+            InvoiceSettledConfirmationThreshold = storeConfig.InvoiceSettledConfirmationThreshold is int threshold
+                ? Math.Max(1, threshold)
+                : null
         };
 
         context.Prompt.Destination = address;
@@ -68,11 +70,11 @@ public class DecredLikePaymentMethodHandler(
         var config = ParsePaymentMethodConfig(validationContext.Config) as DecredPaymentPromptDetails
             ?? new DecredPaymentPromptDetails();
 
-        if (config.InvoiceSettledConfirmationThreshold is < 0)
+        if (config.InvoiceSettledConfirmationThreshold is < 1)
         {
             validationContext.ModelState.AddModelError(
                 nameof(config.InvoiceSettledConfirmationThreshold),
-                "The confirmation threshold cannot be negative.");
+                "The confirmation threshold must be at least 1.");
         }
 
         var requestedAccount = DecredPaymentPromptDetails.NormalizeAccountName(config.AccountName);

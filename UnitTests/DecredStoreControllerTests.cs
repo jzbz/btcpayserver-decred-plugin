@@ -166,6 +166,28 @@ public static class DecredStoreControllerTests
         Assert.Equal("store-b", saved.AccountName);
     }
 
+    [UnitTest]
+    public static async Task SetStoreSettings_RejectsZeroAndNegativeConfirmationThreshold()
+    {
+        foreach (var invalidThreshold in new[] { 0, -1 })
+        {
+            var (controller, _, _) = CreateController(isServerAdmin: true, initialAccount: "default");
+            var model = new DecredStoreViewModel
+            {
+                Enabled = true,
+                AccountName = "default",
+                InvoiceSettledConfirmationThreshold = invalidThreshold
+            };
+
+            var result = await controller.SetStoreDecredLikePaymentMethod("DCR", model);
+            Assert.True(result is ViewResult,
+                $"Confirmation threshold {invalidThreshold} must return ViewResult with ModelState error");
+            Assert.False(controller.ModelState.IsValid);
+            var error = controller.ModelState[nameof(DecredStoreViewModel.InvoiceSettledConfirmationThreshold)]?.Errors[0].ErrorMessage;
+            Assert.Contains("at least 1", error);
+        }
+    }
+
     static StubHttpMessageHandler CreateSendFailureHandler(Func<Exception> sendFromException)
     {
         return new StubHttpMessageHandler(async (req, _) =>

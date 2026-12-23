@@ -104,7 +104,7 @@ public class DecredListener(
                     ? DecredPaymentPromptDetails.RequiredConfirmations(
                         prompt.Details?.ToObject<DecredPaymentPromptDetails>(),
                         invoice.SpeedPolicy)
-                    : 0;
+                    : 1;
 
                 var seenTxIds = new HashSet<string>();
                 // One entry per output: sum outputs of the same transaction paying

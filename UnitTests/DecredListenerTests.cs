@@ -79,6 +79,24 @@ public static class DecredListenerTests
 
         Assert.Equal(PaymentStatus.Processing, InvokeGetPaymentStatus(0, prompt, invoice));
         Assert.Equal(PaymentStatus.Settled, InvokeGetPaymentStatus(1, prompt, invoice));
+
+        // Legacy HighSpeed invoices normalize to 1 confirmation (BTCPay 2.5+ policy).
+        var highSpeed = CreateTestInvoice(SpeedPolicy.HighSpeed);
+        var highSpeedPrompt = highSpeed.GetPaymentPrompt(DcrPmi);
+        Assert.Equal(PaymentStatus.Processing, InvokeGetPaymentStatus(0, highSpeedPrompt, highSpeed));
+        Assert.Equal(PaymentStatus.Settled, InvokeGetPaymentStatus(1, highSpeedPrompt, highSpeed));
+
+        // Legacy 0-threshold prompts also require at least 1 confirmation.
+        var zeroThreshold = CreateTestInvoice(SpeedPolicy.MediumSpeed, threshold: 0);
+        var zeroPrompt = zeroThreshold.GetPaymentPrompt(DcrPmi);
+        Assert.Equal(PaymentStatus.Processing, InvokeGetPaymentStatus(0, zeroPrompt, zeroThreshold));
+        Assert.Equal(PaymentStatus.Settled, InvokeGetPaymentStatus(1, zeroPrompt, zeroThreshold));
+
+        // Explicit thresholds > 1 are honored.
+        var customThreshold = CreateTestInvoice(SpeedPolicy.MediumSpeed, threshold: 3);
+        var customPrompt = customThreshold.GetPaymentPrompt(DcrPmi);
+        Assert.Equal(PaymentStatus.Processing, InvokeGetPaymentStatus(2, customPrompt, customThreshold));
+        Assert.Equal(PaymentStatus.Settled, InvokeGetPaymentStatus(3, customPrompt, customThreshold));
     }
 
     [UnitTest]

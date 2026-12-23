@@ -103,10 +103,10 @@ public class DecredLikeStoreController(
         var isServerAdmin = await IsServerAdminAsync();
         var existingAccount = await GetConfiguredAccountAsync(cryptoCode);
 
-        // min="0" on the input is only a hint to the browser.
-        if (model.InvoiceSettledConfirmationThreshold < 0)
+        // min="1" on the input is only a hint to the browser.
+        if (model.InvoiceSettledConfirmationThreshold < 1)
             ModelState.AddModelError(nameof(model.InvoiceSettledConfirmationThreshold),
-                "The confirmation threshold cannot be negative.");
+                "The confirmation threshold must be at least 1.");
 
         if (!ModelState.IsValid)
         {

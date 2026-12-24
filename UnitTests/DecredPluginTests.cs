@@ -151,26 +151,35 @@ public static class DecredPluginTests
     }
 
     [UnitTest]
-    public static void PluginManifest_MatchesAssemblyVersionAndDependency()
+    public static void PluginMetadata_DoesNotBundleStaticManifestAndMatchesCsprojVersion()
     {
         var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Plugins", "Decred", "BTCPayServer.Plugins.Decred.json")))
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Plugins", "Decred", "BTCPayServer.Plugins.Decred.csproj")))
             dir = dir.Parent;
-        Assert.NotNull(dir, "Could not locate BTCPayServer.Plugins.Decred.json");
+        Assert.NotNull(dir, "Could not locate BTCPayServer.Plugins.Decred.csproj");
 
         var pluginDir = Path.Combine(dir!.FullName, "Plugins", "Decred");
-        var manifest = Newtonsoft.Json.Linq.JObject.Parse(
-            File.ReadAllText(Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.json")));
+        var staticManifestPath = Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.json");
+        Assert.False(File.Exists(staticManifestPath),
+            "Static BTCPayServer.Plugins.Decred.json must not be bundled inside .btcpay; " +
+            "BTCPayServer.PluginPacker generates .btcpay.json from the loaded plugin assembly.");
+
         var csproj = File.ReadAllText(Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.csproj"));
+        Assert.False(csproj.Contains("BTCPayServer.Plugins.Decred.json", StringComparison.Ordinal),
+            "csproj must not reference or copy a static BTCPayServer.Plugins.Decred.json manifest");
+
+        var match = System.Text.RegularExpressions.Regex.Match(csproj, @"<Version>([^<]+)</Version>");
+        Assert.True(match.Success, "csproj must define <Version>");
+        var parsedCsproj = Version.Parse(match.Groups[1].Value);
+        var expectedAssemblyVersion = parsedCsproj.Revision < 0
+            ? new Version(parsedCsproj.Major, parsedCsproj.Minor, parsedCsproj.Build, 0)
+            : parsedCsproj;
+
         var plugin = new DecredPlugin();
-
-        Assert.Equal(plugin.Identifier, (string)manifest["Identifier"]);
-        Assert.Contains($"<Version>{(string)manifest["Version"]}</Version>", csproj,
-            "Manifest Version must match the csproj <Version>");
-
+        Assert.Equal("BTCPayServer.Plugins.Decred", plugin.Identifier);
+        Assert.Equal(expectedAssemblyVersion, plugin.Version,
+            $"Loaded plugin Version ({plugin.Version}) must match csproj <Version> ({expectedAssemblyVersion})");
         var dependency = plugin.Dependencies.Single(d => d.Identifier == "BTCPayServer");
-        var manifestDependency = manifest["Dependencies"]!.Single(d => (string)d["Identifier"] == "BTCPayServer");
-        Assert.Equal(dependency.Condition, (string)manifestDependency["Condition"],
-            "Manifest BTCPayServer dependency must match DecredPlugin.Dependencies");
+        Assert.Equal(">=2.5.1", dependency.Condition);
     }
 }

@@ -72,11 +72,10 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
    This starts a `dcrwallet` container in SPV mode using `ghcr.io/jzbz/decred:2.1.7` alongside your existing stack and syncs headers and blocks from the Decred P2P network. To use a different image permanently, edit `image:` in `decred.custom.yml` (or export `BTCPAY_DCR_IMAGE` before running setup/update).
 
-5. Install the plugin from [GitHub Releases](https://github.com/jzbz/btcpayserver-decred-plugin/releases/latest):
+5. Install the plugin from [GitHub Releases](https://github.com/jzbz/btcpayserver-decred-plugin/releases/latest) (or via Plugin Builder under **Server Settings > Plugins**, searching for `decred` / `Decred (DCR)`):
 
    - Download `BTCPayServer.Plugins.Decred.btcpay` (and verify `SHA256SUMS` with `SHA256SUMS.asc`).
    - In your BTCPay Server admin panel, open **Server Settings > Plugins**, use **Upload Plugin** to upload `BTCPayServer.Plugins.Decred.btcpay`, and restart BTCPay Server when prompted.
-   - Do not install the older unlisted `1.0.1` `decred-plugin` entry from Plugin Builder; that build tracks an older repository and does not include this fork's changes.
 
 6. Open **Wallets > Decred** in your store's sidebar to check the sync status, enable DCR payments, and optionally create or assign a dedicated `dcrwallet` account for the store. Once `dcrwallet` is synced, the store is ready to accept DCR.
 

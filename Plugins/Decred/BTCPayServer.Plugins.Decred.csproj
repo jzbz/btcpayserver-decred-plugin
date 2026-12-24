@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Razor">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <AddRazorSupportForMvc>true</AddRazorSupportForMvc>
     <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
     <LangVersion>14.0</LangVersion>
@@ -9,19 +9,21 @@
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
   </PropertyGroup>
 
-  <ItemGroup>
-    <ProjectReference Include="../../submodules/btcpayserver/BTCPayServer/BTCPayServer.csproj">
+  <!-- Ensure referencing BTCPayServer does not bundle host assemblies or native libs in the plugin package. -->
+  <ItemDefinitionGroup>
+    <ProjectReference>
+      <Properties>StaticWebAssetsEnabled=false</Properties>
       <Private>false</Private>
-      <ExcludeAssets>runtime</ExcludeAssets>
+      <ExcludeAssets>runtime;native;build;buildTransitive;contentFiles</ExcludeAssets>
     </ProjectReference>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../submodules/btcpayserver/BTCPayServer/BTCPayServer.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="decred.svg" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="BTCPayServer.Plugins.Decred.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

@@ -103,6 +103,11 @@ jobs:
             -p:AllowMissingPrunePackageData=true \
             -o "$publish_dir"
 
+          if [ -e "$publish_dir/BTCPayServer.Plugins.Decred.json" ]; then
+            echo "::error::Publish output must not include a static BTCPayServer.Plugins.Decred.json manifest"
+            exit 1
+          fi
+
           dotnet run \
             --project submodules/btcpayserver/BTCPayServer.PluginPacker/BTCPayServer.PluginPacker.csproj \
             -c Release \
@@ -132,6 +137,7 @@ jobs:
           cp "$ver_dir/BTCPayServer.Plugins.Decred.btcpay" dist/
           cp "$ver_dir/BTCPayServer.Plugins.Decred.btcpay.json" dist/
           ls -lh dist/
+          unzip -l dist/BTCPayServer.Plugins.Decred.btcpay
           cat dist/BTCPayServer.Plugins.Decred.btcpay.json
           echo
 

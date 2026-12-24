@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
@@ -44,8 +45,9 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             UriScheme = "decred",
             DefaultRateRules =
             [
-                "DCR_X = DCR_USD * USD_X",
-                "DCR_USD = kraken(DCR_USD)"
+                "DCR_X = DCR_BTC * BTC_X",
+                "DCR_BTC = decred(DCR_BTC)",
+                "DCR_USD = decred(DCR_USD)"
             ]
         };
 
@@ -69,6 +71,7 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         });
 
         ConfigureDecredConfiguration(services);
+        ConfigureDecredRates(services);
 
         services.AddSingleton<DecredRpcProvider>();
         services.AddSingleton<IDecredAccountAssignmentStore, StoreRepositoryDecredAccountAssignmentStore>();
@@ -169,6 +172,25 @@ public class DecredPlugin : BaseBTCPayServerPlugin
                         new AuthenticationHeaderValue("Basic", credentials);
                 }
             });
+    }
+
+    static void ConfigureDecredRates(IServiceCollection services)
+    {
+        services.AddHttpClient(DecredRateProvider.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All
+            })
+            .ConfigureHttpClient(client =>
+            {
+                // Keep rate fetches bounded so a stalled upstream falls over quickly.
+                client.Timeout = TimeSpan.FromSeconds(10);
+                var version = typeof(DecredPlugin).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+                client.DefaultRequestHeaders.UserAgent.Add(
+                    new ProductInfoHeaderValue("BTCPayServer.Plugins.Decred", version));
+            });
+
+        services.AddRateProvider<DecredRateProvider>();
     }
 
     static X509Certificate2? LoadRpcCertificate(string? certPath)

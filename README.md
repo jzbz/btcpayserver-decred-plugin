@@ -9,7 +9,7 @@ The plugin talks directly to `dcrwallet` (in SPV mode) via JSON-RPC — no `dcrd
 - **Direct SPV wallet integration:** polls `dcrwallet` for sync status, block height, and incoming payments, reconciling confirmations as well as evicted or conflicted transactions.
 - **Native BTCPay v2 UI:** store wallet overview with live sync progress bar, spendable/total/unconfirmed balances, QR code receive panel (`Address` and `decred:` payment link tabs), send form with a `Max` spendable helper, recent account transactions with block explorer links, and invoice payment details.
 - **Per-store accounts & admin isolation:** server administrators can create `dcrwallet` accounts, assign an account per store, generate receive addresses, inspect recent transactions, and send funds; non-admin store owners can enable/disable DCR payments and configure confirmation thresholds without accessing the shared wallet.
-- **Rates & block explorer:** defaults to Kraken `DCR/USD` rate rules and links transactions to `dcrdata.decred.org` (mainnet) or `testnet.dcrdata.org` (non-mainnet).
+- **Rates & block explorer:** ships a built-in `decred` rate provider (Kraken `DCR/USD` + `BTC/USD` primary, with automatic fallback to CoinGecko, CoinPaprika, KuCoin, and Gate.io) covering `DCR_USD`, `DCR_BTC`, and non-USD currencies via `DCR_BTC * BTC_X`, and links transactions to `dcrdata.decred.org` (mainnet) or `testnet.dcrdata.org` (non-mainnet).
 
 ## Deployment
 

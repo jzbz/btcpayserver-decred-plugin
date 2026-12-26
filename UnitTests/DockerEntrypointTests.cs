@@ -274,6 +274,9 @@ public static class DockerEntrypointTests
             "Compose fragment must point at the published fork image, not the unpublished decred org image");
         Assert.Contains("image: ${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}", compose);
         Assert.Contains("--gaplimit=200", compose);
+        Assert.Contains("dcr_wallet:/home/decred/.dcrwallet", compose);
+        Assert.False(compose.Contains("/root/.dcrwallet"),
+            "Compose fragment must mount the wallet volume under the non-root user's home directory");
 
         var btcpayIdx = compose.IndexOf("  btcpayserver:", StringComparison.Ordinal);
         Assert.True(btcpayIdx > 0, "Compose fragment must configure the btcpayserver service");
@@ -287,5 +290,141 @@ public static class DockerEntrypointTests
             "btcpayserver must not receive the wallet unlock passphrase env file");
         Assert.False(btcpaySection.Contains("BTCPAY_DCR_WALLET_PASSPHRASE"),
             "btcpayserver must not receive BTCPAY_DCR_WALLET_PASSPHRASE");
+
+        var tlsPinPath = Path.Combine(root, "docker-fragment", "opt-decred-tls-pin.yml");
+        Assert.True(File.Exists(tlsPinPath), "opt-decred-tls-pin.yml must exist for opt-in cert-only TLS pinning");
+        var tlsPin = File.ReadAllText(tlsPinPath);
+        Assert.Contains("DCRWALLET_RPC_CERT: /rpc-cert/rpc.cert", tlsPin);
+        Assert.Contains("BTCPAY_DCR_RPC_CERT: /etc/dcrwallet/rpc.cert", tlsPin);
+        Assert.Contains("dcr_rpc_cert:/etc/dcrwallet:ro", tlsPin);
+        Assert.False(tlsPin.Contains("dcr_wallet:"),
+            "opt-decred-tls-pin.yml must share only a cert-only volume, never dcr_wallet");
+    }
+
+    [UnitTest]
+    public static void Entrypoint_ReplacesPreexistingWorldReadableOrSymlinkRuntimeConfWith0600()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var root = FindRepoRoot();
+        var entrypoint = Path.Combine(root, "docker-entrypoint.sh");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dcr-ep-perm-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var stubBin = Path.Combine(tempDir, "dcrwallet");
+            var modeOut = Path.Combine(tempDir, "mode.txt");
+            var runtimeConf = Path.Combine(tempDir, "runtime.conf");
+            var decoyTarget = Path.Combine(tempDir, "decoy.txt");
+
+            File.WriteAllText(stubBin, $"""
+                #!/bin/sh
+                stat -c '%a' "{runtimeConf}" > "{modeOut}" 2>/dev/null || true
+                """);
+            File.SetUnixFileMode(stubBin,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            // Case 1: pre-existing 0644 file must be replaced with 0600.
+            File.WriteAllText(runtimeConf, "stale");
+            File.SetUnixFileMode(runtimeConf,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+            var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --spv")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+            psi.Environment["DCRWALLET_CONFIG_FILE"] = Path.Combine(tempDir, "nonexistent.conf");
+            psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
+            psi.Environment["BTCPAY_DCR_WALLET_PASSPHRASE"] = "secret-pass";
+
+            using (var proc = Process.Start(psi)!)
+            {
+                var stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(5000);
+                Assert.Equal(0, proc.ExitCode, $"Entrypoint failed on 0644 runtime_conf: {stderr}");
+            }
+            Assert.Equal("600", File.ReadAllText(modeOut).Trim(), "Pre-existing 0644 runtime_conf must be replaced with 0600");
+
+            // Case 2: pre-existing symlink must be unlinked, leaving decoy untouched.
+            File.Delete(runtimeConf);
+            File.WriteAllText(decoyTarget, "untouched");
+            File.CreateSymbolicLink(runtimeConf, decoyTarget);
+
+            using (var proc = Process.Start(psi)!)
+            {
+                var stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(5000);
+                Assert.Equal(0, proc.ExitCode, $"Entrypoint failed on symlink runtime_conf: {stderr}");
+            }
+            Assert.Equal("untouched", File.ReadAllText(decoyTarget), "Symlink target must not be overwritten");
+            Assert.Null(new FileInfo(runtimeConf).LinkTarget, "runtime_conf must be a regular file, not a symlink");
+            Assert.Equal("600", File.ReadAllText(modeOut).Trim());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [UnitTest]
+    public static void Entrypoint_ExportsExistingRpcCertAndEmitsRpccertDirective()
+    {
+        var root = FindRepoRoot();
+        var entrypoint = Path.Combine(root, "docker-entrypoint.sh");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dcr-ep-cert-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var fakeHome = Path.Combine(tempDir, "home");
+            var walletDir = Path.Combine(fakeHome, ".dcrwallet");
+            var certDir = Path.Combine(tempDir, "rpc-cert");
+            Directory.CreateDirectory(walletDir);
+            Directory.CreateDirectory(certDir);
+
+            File.WriteAllText(Path.Combine(walletDir, "rpc.cert"), "PUBLIC-CERT-PEM");
+            File.WriteAllText(Path.Combine(walletDir, "rpc.key"), "PRIVATE-KEY-SECRET");
+
+            var exportedCert = Path.Combine(certDir, "rpc.cert");
+            var runtimeConf = Path.Combine(tempDir, "runtime.conf");
+            var confCopy = Path.Combine(tempDir, "conf-copy.txt");
+            var stubBin = Path.Combine(tempDir, "dcrwallet");
+            File.WriteAllText(stubBin, $"""
+                #!/bin/sh
+                cp "{runtimeConf}" "{confCopy}" 2>/dev/null || true
+                """);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stubBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --spv")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+            psi.Environment["HOME"] = fakeHome;
+            psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
+            psi.Environment["DCRWALLET_RPC_CERT"] = exportedCert;
+
+            using var proc = Process.Start(psi)!;
+            var stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(5000);
+            Assert.Equal(0, proc.ExitCode, $"Entrypoint failed with DCRWALLET_RPC_CERT: {stderr}");
+
+            Assert.True(File.Exists(exportedCert), "Existing rpc.cert must be copied to DCRWALLET_RPC_CERT");
+            Assert.Equal("PUBLIC-CERT-PEM", File.ReadAllText(exportedCert));
+            Assert.False(File.Exists(Path.Combine(certDir, "rpc.key")), "Private rpc.key must never be copied into cert dir");
+            var conf = File.ReadAllText(confCopy);
+            Assert.Contains($"rpccert=\"{exportedCert}\"", conf);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
     }
 }

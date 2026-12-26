@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Logging;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Decred.Payments;
@@ -109,15 +110,155 @@ public static class DecredListenerTests
             new EventAggregator(new Logs()), null, null, handlers, null, NullLogger<DecredListener>.Instance);
 
         var invoice = CreateTestInvoice(SpeedPolicy.MediumSpeed);
-        var method = typeof(DecredListener).GetMethod(
-            "HandlePaymentData", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        Assert.NotNull(method, "DecredListener.HandlePaymentData not found");
+        var prompt = invoice.GetPaymentPrompt(DcrPmi);
+        var existingByTxId = DecredListener.IndexPaymentsByTxId(invoice, DcrPmi);
+        var pendingUpdates = new List<(string InvoiceId, PaymentEntity Payment)>();
 
         // With _paymentService == null, attempting to insert a new payment throws NullReferenceException.
         // A conflicted new transaction (confirmations = -1) must be ignored without calling AddPayment.
-        var task = (Task)method.Invoke(listener,
-            ["DCR", DcrPmi, invoice, "tx-conflicted", 1.0m, -1L, 1700000000L]);
-        await task;
+        await listener.HandlePaymentDataCore(
+            "DCR", DcrPmi, invoice, prompt, 1, existingByTxId, pendingUpdates,
+            "tx-conflicted", 1.0m, -1L, 1700000000L);
+        Assert.Equal(0, pendingUpdates.Count);
+    }
+
+    [UnitTest]
+    public static async Task HandlePaymentDataCore_ReconcilesAmountAndCapsTrackedConfirmations()
+    {
+        var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
+        var handler = new DecredLikePaymentMethodHandler(network, null);
+        var handlers = new PaymentMethodHandlerDictionary([handler]);
+        var listener = new DecredListener(
+            new EventAggregator(new Logs()), null, null, handlers, null, NullLogger<DecredListener>.Instance);
+
+        var invoice = CreateTestInvoice(SpeedPolicy.MediumSpeed);
+        var prompt = invoice.GetPaymentPrompt(DcrPmi);
+        var existingPayment = new PaymentEntity
+        {
+            Id = "tx-multi#DsTestAddress1234567890",
+            PaymentMethodId = DcrPmi,
+            Status = PaymentStatus.Settled,
+            Currency = "DCR",
+            Value = 0.6m,
+            Rate = 1m,
+            InvoiceEntity = invoice,
+            Details = JObject.FromObject(new DecredLikePaymentData
+            {
+                TransactionId = "tx-multi",
+                ConfirmationCount = 1,
+                Address = "DsTestAddress1234567890"
+            })
+        };
+        existingPayment.UpdateAmounts();
+#pragma warning disable CS0618
+        invoice.Payments = [existingPayment];
+#pragma warning restore CS0618
+
+        var existingByTxId = DecredListener.IndexPaymentsByTxId(invoice, DcrPmi);
+        var pendingUpdates = new List<(string InvoiceId, PaymentEntity Payment)>();
+
+        // Amount grows from 0.6 to 1.0 while confirmations and status stay identical.
+        await listener.HandlePaymentDataCore(
+            "DCR", DcrPmi, invoice, prompt, 1, existingByTxId, pendingUpdates,
+            "tx-multi", 1.0m, 1L, 1700000000L);
+        Assert.Equal(1, pendingUpdates.Count, "Increased payment amount must queue a payment update");
+        Assert.Equal(1.0m, existingPayment.Value);
+        Assert.Equal(1.0m, existingPayment.PaidAmount.Gross);
+
+        // Once tracked confirmations reach MaxTrackedConfirmations (6), higher confirmations do not rewrite DB.
+        pendingUpdates.Clear();
+        await listener.HandlePaymentDataCore(
+            "DCR", DcrPmi, invoice, prompt, 1, existingByTxId, pendingUpdates,
+            "tx-multi", 1.0m, 6L, 1700000000L);
+        Assert.Equal(1, pendingUpdates.Count);
+        Assert.Equal(6L, existingByTxId["tx-multi"].Data.ConfirmationCount);
+
+        pendingUpdates.Clear();
+        await listener.HandlePaymentDataCore(
+            "DCR", DcrPmi, invoice, prompt, 1, existingByTxId, pendingUpdates,
+            "tx-multi", 1.0m, 25L, 1700000000L);
+        Assert.Equal(0, pendingUpdates.Count, "Confirmations past MaxTrackedConfirmations must not trigger redundant updates");
+        Assert.Equal(6L, existingByTxId["tx-multi"].Data.ConfirmationCount);
+
+        // Custom thresholds above 6 are still honored rather than prematurely capped at 6.
+        Assert.Equal(10L, DecredListener.CapTrackedConfirmations(12L, requiredConfirmations: 10));
+        Assert.Equal(8L, DecredListener.CapTrackedConfirmations(8L, requiredConfirmations: 10));
+        Assert.Equal(-1L, DecredListener.CapTrackedConfirmations(-1L, requiredConfirmations: 1));
+    }
+
+    [UnitTest]
+    public static async Task GetReceivedByAddress_NonMethodNotFoundError_PropagatesWithoutFallback()
+    {
+        int calls = 0;
+        var errHandler = new StubHttpMessageHandler(_ =>
+        {
+            calls++;
+            return StubHttpMessageHandler.JsonResponse("Service Unavailable", System.Net.HttpStatusCode.ServiceUnavailable);
+        });
+        var client = new JsonRpcClient(new Uri("https://127.0.0.1:9110"), new HttpClient(errHandler));
+
+        await Assert.ThrowsAsync<JsonRpcException>(() =>
+            DecredListener.GetReceivedByAddress(client, ["DsAddr1"], CancellationToken.None));
+        Assert.Equal(1, calls, "HTTP 503 on listaddresstransactions must propagate instead of falling back to listtransactions");
+
+        calls = 0;
+        var internalErrHandler = new StubHttpMessageHandler(_ =>
+        {
+            calls++;
+            return StubHttpMessageHandler.JsonResponse("""{"result":null,"error":{"code":-32603,"message":"Internal error"}}""");
+        });
+        var internalClient = new JsonRpcClient(new Uri("https://127.0.0.1:9110"), new HttpClient(internalErrHandler));
+
+        var ex = await Assert.ThrowsAsync<JsonRpcException>(() =>
+            DecredListener.GetReceivedByAddress(internalClient, ["DsAddr1"], CancellationToken.None));
+        Assert.Equal(-32603, ex.Code);
+        Assert.Equal(1, calls);
+    }
+
+    [UnitTest]
+    public static async Task FlushPaymentUpdatesAsync_BatchesOnceAndFallsBackPerItemOnError()
+    {
+        var p1 = new PaymentEntity { Id = "p1" };
+        var p2 = new PaymentEntity { Id = "p2" };
+        var p3 = new PaymentEntity { Id = "p3" };
+
+        // Happy path: one batched UpdatePayments call and deduplicated invoice events.
+        var batchCalls = new List<int>();
+        var events = new List<string>();
+        await DecredListener.FlushPaymentUpdatesAsync(
+            [("inv-1", p1), ("inv-1", p2), ("inv-2", p3)],
+            list =>
+            {
+                batchCalls.Add(list.Count);
+                return Task.CompletedTask;
+            },
+            e => events.Add(e.InvoiceId),
+            NullLogger<DecredListener>.Instance);
+        Assert.Equal(1, batchCalls.Count);
+        Assert.Equal(3, batchCalls[0]);
+        Assert.Equal(2, events.Count);
+
+        // Failure path: batch throws (e.g. p2 deleted concurrently), fallback still commits p1 and p3.
+        var committed = new List<string>();
+        var fallbackEvents = new List<string>();
+        await DecredListener.FlushPaymentUpdatesAsync(
+            [("inv-1", p1), ("inv-2", p2), ("inv-3", p3)],
+            list =>
+            {
+                if (list.Count > 1 || list[0].Id == "p2")
+                    throw new KeyNotFoundException("p2 deleted");
+                committed.Add(list[0].Id);
+                return Task.CompletedTask;
+            },
+            e => fallbackEvents.Add(e.InvoiceId),
+            NullLogger<DecredListener>.Instance);
+
+        Assert.Equal(2, committed.Count);
+        Assert.True(committed.Contains("p1"));
+        Assert.True(committed.Contains("p3"));
+        Assert.Equal(2, fallbackEvents.Count);
+        Assert.True(fallbackEvents.Contains("inv-1"));
+        Assert.True(fallbackEvents.Contains("inv-3"));
     }
 
     [UnitTest]

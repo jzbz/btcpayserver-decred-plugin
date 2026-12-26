@@ -289,6 +289,31 @@ public static class DecredRateProviderTests
     }
 
     [UnitTest]
+    public static async Task GetRatesAsync_OversizedResponse_RejectedAndFallsBackToNextSource()
+    {
+        var oversizedKraken = ValidKrakenJson + new string(' ', 512);
+        var requestedUrls = new System.Collections.Generic.List<string>();
+        var factory = new StubHttpClientFactory(new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri!.AbsoluteUri;
+            requestedUrls.Add(url);
+            if (url == DecredRateProvider.KrakenTickerUrl)
+                return StubHttpMessageHandler.JsonResponse(oversizedKraken);
+            if (url == DecredRateProvider.CoinGeckoPriceUrl)
+                return StubHttpMessageHandler.JsonResponse(ValidCoinGeckoJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var provider = new DecredRateProvider(factory, logger: null, maxResponseBytes: 300);
+        var rates = await provider.GetRatesAsync(CancellationToken.None);
+
+        Assert.Equal(2, requestedUrls.Count);
+        Assert.Equal(DecredRateProvider.KrakenTickerUrl, requestedUrls[0]);
+        Assert.Equal(DecredRateProvider.CoinGeckoPriceUrl, requestedUrls[1]);
+        Assert.Equal(7.39m, FindPair(rates, "DCR", "USD").BidAsk.Bid);
+    }
+
+    [UnitTest]
     public static void DefaultRateRules_ResolveDirectUsdBtcAndCrossFiatViaPreferredExchange()
     {
         var services = new ServiceCollection();

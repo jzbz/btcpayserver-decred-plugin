@@ -29,6 +29,20 @@ public class DecredRpcProvider
 
         foreach (var (cryptoCode, item) in configuration.DecredLikeConfigurationItems)
         {
+            var endpoint = item.WalletRpcUri.GetLeftPart(UriPartial.Authority);
+            if (!string.Equals(item.WalletRpcUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "{CryptoCode} wallet RPC URI {Endpoint} uses cleartext {Scheme}://; configure https:// with BTCPAY_{CryptoCode}_RPC_CERT.",
+                    cryptoCode, endpoint, item.WalletRpcUri.Scheme, cryptoCode);
+            }
+            else if (item.RpcCertificate == null)
+            {
+                _logger.LogWarning(
+                    "{CryptoCode} wallet RPC TLS certificate pinning (BTCPAY_{CryptoCode}_RPC_CERT) is not configured; accepting any TLS certificate for {Endpoint}.",
+                    cryptoCode, cryptoCode, endpoint);
+            }
+
             var walletHttpClient = httpClientFactory.CreateClient($"{cryptoCode}client");
             walletClients.Add(cryptoCode, new JsonRpcClient(item.WalletRpcUri, walletHttpClient));
         }

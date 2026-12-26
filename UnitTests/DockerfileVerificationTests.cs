@@ -58,4 +58,21 @@ public static class DockerfileVerificationTests
         Assert.Contains("F516ADB7A069852C7C28A02D6D897EDF518A031D", stdout);
         Assert.Contains("Decred Release <release@decred.org>", stdout);
     }
+
+    [UnitTest]
+    public static void Dockerfile_RuntimeStageOmitsCurlAndSetsNonRootUser()
+    {
+        var root = FindRepoRoot();
+        var dockerfile = File.ReadAllText(Path.Combine(root, "Dockerfile.decred"));
+
+        var secondFromIdx = dockerfile.LastIndexOf("FROM ", StringComparison.Ordinal);
+        Assert.True(secondFromIdx > 0, "Dockerfile.decred must have a multi-stage runtime FROM");
+        var runtimeStage = dockerfile[secondFromIdx..];
+
+        Assert.False(runtimeStage.Contains("curl", StringComparison.Ordinal),
+            "Final runtime stage must not install unused curl");
+        Assert.Contains("USER decred", runtimeStage);
+        Assert.Contains("/home/decred/.dcrwallet", runtimeStage);
+        Assert.False(runtimeStage.Contains("/root/.dcrwallet", StringComparison.Ordinal));
+    }
 }

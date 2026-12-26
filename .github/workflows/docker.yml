@@ -9,6 +9,11 @@ on:
       decred_version:
         description: 'Decred version to build (overrides DECRED_VERSION, e.g. 2.1.7)'
         required: false
+      update_latest:
+        description: 'Also move :latest when overriding decred_version'
+        required: false
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -26,16 +31,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set image name (GHCR requires lowercase)
         id: image
-        run: echo "name=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/decred" >> $GITHUB_OUTPUT
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: printf 'name=%s/decred\n' "${REPO_OWNER,,}" >> "$GITHUB_OUTPUT"
 
       - name: Resolve Decred version
         id: version
         env:
           INPUT_DECRED_VERSION: ${{ inputs.decred_version }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
         run: |
           # The Decred version is independent of the plugin's git tag.
           # Use the workflow_dispatch override if provided, else the DECRED_VERSION env.
@@ -45,6 +56,12 @@ jobs:
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          TAGS="${REGISTRY:-ghcr.io}/${IMAGE_NAME:-decred/decred}:${VERSION}"
+          if [ "$VERSION" = "$DECRED_VERSION" ] || [ "${INPUT_UPDATE_LATEST:-false}" = "true" ]; then
+            TAGS="${TAGS},${REGISTRY:-ghcr.io}/${IMAGE_NAME:-decred/decred}:latest"
+          fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -61,6 +78,4 @@ jobs:
           push: true
           build-args: |
             DECRED_VERSION=${{ steps.version.outputs.version }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:${{ steps.version.outputs.version }}
-            ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:latest
+          tags: ${{ steps.version.outputs.tags }}

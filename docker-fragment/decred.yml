@@ -8,6 +8,8 @@
 # Credentials are loaded from separate 0600 env files alongside .env so
 # btcpay-setup.sh / btcpay-update.sh never overwrite them and btcpayserver
 # never receives the wallet unlock passphrase.
+# To pin TLS validation to dcrwallet's rpc.cert via a cert-only shared volume,
+# also enable opt-decred-tls-pin.custom.yml.
 
 services:
   dcrwallet:
@@ -27,7 +29,7 @@ services:
     expose:
       - "9110"
     volumes:
-      - "dcr_wallet:/root/.dcrwallet"
+      - "dcr_wallet:/home/decred/.dcrwallet"
 
   btcpayserver:
     env_file:

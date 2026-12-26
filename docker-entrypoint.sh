@@ -32,17 +32,31 @@ if [ -n "${BTCPAY_DCR_RPC_PASSWORD:-}" ] && [ -z "${BTCPAY_DCR_RPC_USERNAME:-}" 
     exit 1
 fi
 
-# When credentials or passphrase are supplied via environment variables, write
-# them into a 0600 runtime config file so they never appear in CLI argv.
+# When credentials, passphrase, or an explicit RPC cert path are supplied via
+# environment variables, write them into a 0600 runtime config file so secrets
+# never appear in CLI argv.
 if [ -n "${BTCPAY_DCR_WALLET_PASSPHRASE:-}" ] || \
    [ -n "${BTCPAY_DCR_RPC_USERNAME:-}" ] || \
-   [ -n "${BTCPAY_DCR_RPC_PASSWORD:-}" ]; then
-    base_conf="${DCRWALLET_CONFIG_FILE:-/root/.dcrwallet/dcrwallet.conf}"
+   [ -n "${BTCPAY_DCR_RPC_PASSWORD:-}" ] || \
+   [ -n "${DCRWALLET_RPC_CERT:-}" ]; then
+    wallet_home="${HOME:-/home/decred}/.dcrwallet"
+    base_conf="${DCRWALLET_CONFIG_FILE:-${wallet_home}/dcrwallet.conf}"
     runtime_conf="${DCRWALLET_RUNTIME_CONF:-/tmp/dcrwallet-runtime.conf}"
+
+    # If opt-in cert sharing points rpccert to a separate cert-only volume and
+    # the wallet already has an rpc.cert in its data directory, copy only the
+    # public certificate (never rpc.key or wallet.db) so the existing keypair stays valid.
+    if [ -n "${DCRWALLET_RPC_CERT:-}" ] && \
+       [ ! -e "$DCRWALLET_RPC_CERT" ] && \
+       [ -f "${wallet_home}/rpc.cert" ]; then
+        cp "${wallet_home}/rpc.cert" "$DCRWALLET_RPC_CERT"
+        chmod 0644 "$DCRWALLET_RPC_CERT"
+    fi
 
     old_umask="$(umask)"
     umask 077
-    : > "$runtime_conf"
+    rm -f -- "$runtime_conf"
+    (set -C; : > "$runtime_conf")
     if [ -f "$base_conf" ]; then
         cat "$base_conf" > "$runtime_conf"
     fi
@@ -59,10 +73,14 @@ if [ -n "${BTCPAY_DCR_WALLET_PASSPHRASE:-}" ] || \
         wallet_pass="$(escape_ini_string "$BTCPAY_DCR_WALLET_PASSPHRASE")"
         printf 'pass="%s"\n' "$wallet_pass" >> "$runtime_conf"
     fi
+    if [ -n "${DCRWALLET_RPC_CERT:-}" ]; then
+        rpc_cert="$(escape_ini_string "$DCRWALLET_RPC_CERT")"
+        printf 'rpccert="%s"\n' "$rpc_cert" >> "$runtime_conf"
+    fi
     umask "$old_umask"
 
     unset BTCPAY_DCR_WALLET_PASSPHRASE BTCPAY_DCR_RPC_USERNAME BTCPAY_DCR_RPC_PASSWORD \
-          rpc_user rpc_pass wallet_pass
+          DCRWALLET_RPC_CERT rpc_user rpc_pass wallet_pass rpc_cert
     shift
     exec dcrwallet --configfile="$runtime_conf" "$@"
 fi

@@ -9,7 +9,7 @@ The plugin talks directly to `dcrwallet` (in SPV mode) via JSON-RPC — no `dcrd
 - **Direct SPV wallet integration:** polls `dcrwallet` for sync status, block height, and incoming payments, reconciling confirmations as well as evicted or conflicted transactions.
 - **Native BTCPay v2 UI:** store wallet overview with live sync progress bar, spendable/total/unconfirmed balances, QR code receive panel (`Address` and `decred:` payment link tabs), send form with a `Max` spendable helper, recent account transactions with block explorer links, and invoice payment details.
 - **Per-store accounts & admin isolation:** server administrators can create `dcrwallet` accounts, assign an account per store, generate receive addresses, inspect recent transactions, and send funds; non-admin store owners can enable/disable DCR payments and configure confirmation thresholds without accessing the shared wallet.
-- **Rates & block explorer:** ships a built-in `decred` rate provider (Kraken `DCR/USD` + `BTC/USD` primary, with automatic fallback to CoinGecko, CoinPaprika, KuCoin, and Gate.io) covering `DCR_USD`, `DCR_BTC`, and non-USD currencies via `DCR_BTC * BTC_X`, and links transactions to `dcrdata.decred.org` (mainnet) or `testnet.dcrdata.org` (non-mainnet).
+- **Rates & block explorer:** ships a built-in `decred` rate provider (Kraken `DCR/USD` + `BTC/USD` primary, with automatic fallback to CoinGecko, CoinPaprika, KuCoin, and Gate.io — KuCoin/Gate.io emergency fallbacks quote USDT as a USD proxy for `DCR_USD` while `DCR_BTC` cancels USDT out) covering `DCR_USD`, `DCR_BTC`, and non-USD currencies via `DCR_BTC * BTC_X`, and links transactions to `dcrdata.decred.org` (mainnet) or `testnet.dcrdata.org` (non-mainnet).
 
 ## Deployment
 
@@ -23,11 +23,16 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
    ```bash
    cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
-   docker run -it --rm -v generated_dcr_wallet:/root/.dcrwallet \
+   docker run -it --rm -v generated_dcr_wallet:/home/decred/.dcrwallet \
      "${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}" dcrwallet --create
    ```
 
    Set a passphrase and **save the seed phrase** — this is the wallet backup. To restore an existing wallet, answer "yes" when asked if you have an existing seed.
+
+   > **Upgrading from an older root-based image:** the container now runs as unprivileged user `decred` (UID/GID `10001`) with its data directory at `/home/decred/.dcrwallet`. Before switching an existing `generated_dcr_wallet` volume from `/root/.dcrwallet`, update ownership once:
+   > ```bash
+   > docker run --rm --user 0 -v generated_dcr_wallet:/data debian:trixie-slim chown -R 10001:10001 /data
+   > ```
 
    Each invoice reserves a fresh address past the wallet's gap limit, so when restoring from seed pass a raised gap limit (the compose fragment runs the wallet with `--gaplimit=200`) or funds received on later addresses will not be discovered.
 
@@ -71,6 +76,16 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
    > ```
 
    This starts a `dcrwallet` container in SPV mode using `ghcr.io/jzbz/decred:2.1.7` alongside your existing stack and syncs headers and blocks from the Decred P2P network. To use a different image permanently, edit `image:` in `decred.custom.yml` (or export `BTCPAY_DCR_IMAGE` before running setup/update).
+
+   To also pin TLS certificate validation between `btcpayserver` and `dcrwallet` using a dedicated cert-only volume (so `btcpayserver` never mounts `wallet.db` or `rpc.key`), install and enable the optional `opt-decred-tls-pin.custom.yml` fragment:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/master/docker-fragment/opt-decred-tls-pin.yml \
+     -o docker-compose-generator/docker-fragments/opt-decred-tls-pin.custom.yml
+   btcpay-fragments add opt-decred-tls-pin.custom
+   ```
+
+   Without `BTCPAY_DCR_RPC_CERT`, the plugin logs a startup warning and accepts any TLS certificate on the private RPC link for backward compatibility.
 
 5. Install the plugin from [GitHub Releases](https://github.com/jzbz/btcpayserver-decred-plugin/releases/latest) (or via Plugin Builder under **Server Settings > Plugins**, searching for `decred` / `Decred (DCR)`):
 
@@ -129,7 +144,7 @@ dcrctl-wallet rescanwallet
 The Docker image (`Dockerfile.decred`, based on `debian:trixie-slim`, published at `ghcr.io/jzbz/decred:2.1.7`) packages `dcrwallet` and `dcrctl` from official Decred releases (`2.1.7`), verifying both the release manifest PGP signature (`decred-release-key.asc`) and SHA-256 checksums before extracting binaries.
 
 - `docker-entrypoint.sh` writes Go-quoted runtime RPC credentials and wallet unlock settings under `[Application Options]` to a `0600` config file instead of passing secrets via command-line arguments.
-- `docker-fragment/` contains the custom Compose fragments (`decred.yml`, `opt-decred-expose.yml`) and reference `crypto-definitions-entry.json` for `btcpayserver-docker`.
+- `docker-fragment/` contains the custom Compose fragments (`decred.yml`, `opt-decred-expose.yml`, `opt-decred-tls-pin.yml`) and reference `crypto-definitions-entry.json` for `btcpayserver-docker`.
 
 ## Development
 

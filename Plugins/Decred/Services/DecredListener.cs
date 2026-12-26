@@ -29,6 +29,10 @@ public class DecredListener(
     // dcrwallet caps a request at 4 MB; a thousand addresses is about 40 kB.
     const int AddressesPerRequest = 1000;
 
+    // Matches BTCPay Server's default MaxTrackedConfirmation (6) so settled
+    // payments on long-lived pending invoices stop generating DB writes every block.
+    internal const int MaxTrackedConfirmations = 6;
+
     // Stopwatch timestamp of the most recent scan's start.
     long _lastScanStarted = long.MinValue;
 
@@ -87,6 +91,8 @@ public class DecredListener(
             return;
         }
 
+        var pendingUpdates = new List<(string InvoiceId, PaymentEntity Payment)>();
+
         foreach (var (invoice, address) in monitored)
         {
             try
@@ -116,8 +122,8 @@ public class DecredListener(
                     if (prompt != null)
                     {
                         await HandlePaymentDataCore(cryptoCode, pmi, invoice, prompt,
-                            requiredConfirmations, existingByTxId!, group.Key,
-                            group.Sum(t => t.Amount), first.Confirmations, first.Time);
+                            requiredConfirmations, existingByTxId!, pendingUpdates,
+                            group.Key, group.Sum(t => t.Amount), first.Confirmations, first.Time);
                     }
                 }
 
@@ -127,16 +133,71 @@ public class DecredListener(
                 if (isComplete && existingByTxId != null)
                 {
                     var evicted = FindEvictedPaymentsFromIndex(existingByTxId, seenTxIds);
-                    if (evicted.Count > 0)
-                    {
-                        await paymentService.UpdatePayments(evicted);
-                        EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
-                    }
+                    foreach (var payment in evicted)
+                        pendingUpdates.Add((invoice.Id, payment));
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Error updating payments for invoice {InvoiceId}", invoice.Id);
+            }
+        }
+
+        if (pendingUpdates.Count > 0)
+        {
+            await FlushPaymentUpdatesAsync(
+                pendingUpdates,
+                paymentService.UpdatePayments,
+                evt => EventAggregator.Publish(evt),
+                logger,
+                cancellationToken);
+        }
+    }
+
+    internal static async Task FlushPaymentUpdatesAsync(
+        List<(string InvoiceId, PaymentEntity Payment)> pendingUpdates,
+        Func<List<PaymentEntity>, Task> updatePayments,
+        Action<InvoiceNeedUpdateEvent> publishUpdate,
+        ILogger logger,
+        CancellationToken cancellationToken = default)
+    {
+        if (pendingUpdates.Count == 0)
+            return;
+
+        try
+        {
+            await updatePayments(pendingUpdates.Select(u => u.Payment).ToList());
+            var notified = new HashSet<string>();
+            foreach (var (invoiceId, _) in pendingUpdates)
+            {
+                if (notified.Add(invoiceId))
+                    publishUpdate(new InvoiceNeedUpdateEvent(invoiceId));
+            }
+            return;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex,
+                "Batched payment update failed for {Count} payment(s); falling back to per-payment updates",
+                pendingUpdates.Count);
+        }
+
+        var fallbackNotified = new HashSet<string>();
+        foreach (var (invoiceId, payment) in pendingUpdates)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                break;
+
+            try
+            {
+                await updatePayments([payment]);
+                if (fallbackNotified.Add(invoiceId))
+                    publishUpdate(new InvoiceNeedUpdateEvent(invoiceId));
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "Error updating payment {PaymentId} for invoice {InvoiceId}",
+                    payment.Id, invoiceId);
             }
         }
     }
@@ -172,9 +233,9 @@ public class DecredListener(
             }
             return (received.ToLookup(t => t.Address!), isComplete);
         }
-        catch (JsonRpcException)
+        catch (JsonRpcException ex) when (ex.Code == -32601)
         {
-            // The wallet rejected the address-scoped call; fall back to its most
+            // Wallet does not support listaddresstransactions; fall back to its most
             // recent transactions, fetched once for all addresses.
             received.Clear();
             var wanted = addresses.ToHashSet();
@@ -186,7 +247,7 @@ public class DecredListener(
         }
     }
 
-    static Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> IndexPaymentsByTxId(
+    internal static Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> IndexPaymentsByTxId(
         InvoiceEntity invoice, PaymentMethodId pmi)
     {
         var map = new Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)>();
@@ -225,31 +286,25 @@ public class DecredListener(
         return FindEvictedPaymentsFromIndex(IndexPaymentsByTxId(invoice, pmi), seenTxIds);
     }
 
-    async Task HandlePaymentData(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
-        string txId, decimal amount, long confirmations, long time)
-    {
-        var prompt = invoice.GetPaymentPrompt(pmi);
-        if (prompt == null) return;
+    internal static long CapTrackedConfirmations(long confirmations, int requiredConfirmations) =>
+        confirmations < 0
+            ? confirmations
+            : Math.Min(confirmations, Math.Max(requiredConfirmations, MaxTrackedConfirmations));
 
-        var requiredConfirmations = DecredPaymentPromptDetails.RequiredConfirmations(
-            prompt.Details?.ToObject<DecredPaymentPromptDetails>(), invoice.SpeedPolicy);
-        var existingByTxId = IndexPaymentsByTxId(invoice, pmi);
-        await HandlePaymentDataCore(cryptoCode, pmi, invoice, prompt, requiredConfirmations,
-            existingByTxId, txId, amount, confirmations, time);
-    }
-
-    async Task HandlePaymentDataCore(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
+    internal async Task HandlePaymentDataCore(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
         PaymentPrompt prompt, int requiredConfirmations,
         Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> existingByTxId,
+        List<(string InvoiceId, PaymentEntity Payment)> pendingUpdates,
         string txId, decimal amount, long confirmations, long time)
     {
         if (!handlers.TryGetValue(pmi, out var handler))
             return;
 
+        var trackedConfirmations = CapTrackedConfirmations(confirmations, requiredConfirmations);
         var paymentData = new DecredLikePaymentData
         {
             TransactionId = txId,
-            ConfirmationCount = confirmations,
+            ConfirmationCount = trackedConfirmations,
             Address = prompt.Destination
         };
 
@@ -259,13 +314,16 @@ public class DecredListener(
         {
             var existing = existingEntry.Entity;
             var existingData = existingEntry.Data;
-            if (existingData.ConfirmationCount != confirmations || existing.Status != status)
+            if (existingData.ConfirmationCount != trackedConfirmations ||
+                existing.Status != status ||
+                existing.Value != amount)
             {
+                existing.Value = amount;
+                existing.UpdateAmounts();
                 existing.Status = status;
                 existing.Details = JToken.FromObject(paymentData);
                 existingByTxId[txId] = (existing, paymentData);
-                await paymentService.UpdatePayments([existing]);
-                EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
+                pendingUpdates.Add((invoice.Id, existing));
             }
             return;
         }
@@ -293,11 +351,11 @@ public class DecredListener(
             EventAggregator.Publish(new InvoiceEvent(updatedInvoice, InvoiceEvent.ReceivedPayment)
                 { Payment = payment });
             EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
-        }
 
-        logger.LogInformation(
-            "Payment detected for invoice {InvoiceId}: {Amount} {CryptoCode}, tx {TxId}, {Confirmations} confirmations",
-            invoice.Id, amount, cryptoCode, txId, confirmations);
+            logger.LogInformation(
+                "Payment detected for invoice {InvoiceId}: {Amount} {CryptoCode}, tx {TxId}, {Confirmations} confirmations",
+                invoice.Id, amount, cryptoCode, txId, confirmations);
+        }
     }
 
     internal static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)

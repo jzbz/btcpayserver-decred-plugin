@@ -66,8 +66,26 @@ public static class DecredStoreControllerTests
         }
     }
 
+    sealed class InMemoryAccountStore : IDecredAccountAssignmentStore
+    {
+        readonly Dictionary<(string StoreId, string CryptoCode), string> _map = new();
+
+        public Task<string> GetAssignedAccountAsync(string storeId, string cryptoCode) =>
+            Task.FromResult(_map.TryGetValue((storeId, cryptoCode.ToUpperInvariant()), out var acct) ? acct : null);
+
+        public Task SetAssignedAccountAsync(string storeId, string cryptoCode, string accountName)
+        {
+            _map[(storeId, cryptoCode.ToUpperInvariant())] = DecredPaymentPromptDetails.NormalizeAccountName(accountName);
+            return Task.CompletedTask;
+        }
+    }
+
     static (DecredLikeStoreController Controller, StoreData Store, PaymentMethodHandlerDictionary Handlers) CreateController(
-        bool isServerAdmin, string initialAccount, System.Net.Http.HttpMessageHandler rpcHandler = null)
+        bool isServerAdmin,
+        string initialAccount,
+        System.Net.Http.HttpMessageHandler rpcHandler = null,
+        IDecredAccountAssignmentStore accountStore = null,
+        DecredSendTracker sendTracker = null)
     {
         var config = new DecredLikeConfiguration();
         System.Net.Http.IHttpClientFactory httpFactory = new EmptyHttpClientFactory();
@@ -81,7 +99,7 @@ public static class DecredStoreControllerTests
         }
         var rpcProvider = new DecredRpcProvider(config, httpFactory, NullLogger<DecredRpcProvider>.Instance);
         var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
-        var handler = new DecredLikePaymentMethodHandler(network, rpcProvider);
+        var handler = new DecredLikePaymentMethodHandler(network, rpcProvider, accountStore);
         var handlers = new PaymentMethodHandlerDictionary([handler]);
 
         var authService = new StubAuthorizationService(isServerAdmin);
@@ -97,7 +115,8 @@ public static class DecredStoreControllerTests
             else if (pt == typeof(StoreRepository)) args[i] = null;
             else if (pt == typeof(ILogger<DecredLikeStoreController>)) args[i] = logger;
             else if (pt == typeof(IAuthorizationService)) args[i] = authService;
-            else if (pt == typeof(IDecredAccountAssignmentStore)) args[i] = null;
+            else if (pt == typeof(IDecredAccountAssignmentStore)) args[i] = accountStore;
+            else if (pt == typeof(DecredSendTracker)) args[i] = sendTracker;
             else throw new InvalidOperationException($"Unexpected constructor param {pt}");
         }
         var controller = (DecredLikeStoreController)ctor.Invoke(args);
@@ -400,5 +419,134 @@ public static class DecredStoreControllerTests
         Assert.NotNull(setMethod, "Missing SetStoreDecredLikePaymentMethod POST action");
         Assert.True(setMethod.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>() != null,
             "SetStoreDecredLikePaymentMethod POST must require ValidateAntiForgeryToken");
+    }
+
+    [UnitTest]
+    public static async Task SetStoreSettings_WhenUpdateStoreFails_DoesNotMutateAssignedAccountStore()
+    {
+        var accountStore = new InMemoryAccountStore();
+        await accountStore.SetAssignedAccountAsync("store-a", "DCR", "store-a");
+        var (controller, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "store-a", accountStore: accountStore);
+
+        await Assert.ThrowsAsync<NullReferenceException>(() =>
+            controller.SetStoreDecredLikePaymentMethod("DCR", new DecredStoreViewModel
+            {
+                Enabled = true,
+                AccountName = "store-b"
+            }));
+
+        Assert.Equal("store-a", await accountStore.GetAssignedAccountAsync("store-a", "DCR"),
+            "SetAssignedAccountAsync must not commit before StoreRepository.UpdateStore succeeds");
+    }
+
+    [UnitTest]
+    public static async Task WalletSend_ConcurrentAndDuplicateSubmissions_Rejected()
+    {
+        int sendCalls = 0;
+        var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource<System.Net.Http.HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "getbalance")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"balances":[{"accountname":"default","spendable":10.0,"total":10.0,"unconfirmed":0.0}],"totalspendable":10.0,"cumulativetotal":10.0,"totalunconfirmed":0.0},"error":null}""");
+            if (method == "validateaddress")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"isvalid":true,"address":"DsValidDest","ismine":false},"error":null}""");
+            if (method == "sendfrom")
+            {
+                sendCalls++;
+                sendStarted.TrySetResult();
+                return await releaseSend.Task;
+            }
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var sharedTracker = new DecredSendTracker();
+        var (firstController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcHandler: handler, sendTracker: sharedTracker);
+        var (secondController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcHandler: handler, sendTracker: sharedTracker);
+
+        var getRes = await firstController.WalletSend("DCR") as ViewResult;
+        Assert.NotNull(getRes);
+        var getModel = getRes.Model as DecredWalletSendViewModel;
+        Assert.NotNull(getModel);
+        Assert.False(string.IsNullOrWhiteSpace(getModel.SubmissionToken));
+
+        var firstTask = firstController.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 4.0m,
+            SubmissionToken = getModel.SubmissionToken
+        });
+        await sendStarted.Task;
+
+        // Concurrent submission for same account (even without a token) must be rejected while sendfrom is in flight.
+        var concurrentRes = await secondController.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 4.0m
+        });
+        Assert.True(concurrentRes is ViewResult);
+        Assert.False(secondController.ModelState.IsValid);
+        Assert.Contains("already being sent", secondController.ModelState[string.Empty]?.Errors[0].ErrorMessage);
+        Assert.Equal(1, sendCalls);
+
+        releaseSend.SetResult(StubHttpMessageHandler.JsonResponse("""{"result":"txid-ok-1","error":null}"""));
+        var firstRes = await firstTask;
+        Assert.True(firstRes is RedirectToActionResult);
+
+        // Replaying the consumed submission token after completion must also be rejected.
+        var (replayController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcHandler: handler, sendTracker: sharedTracker);
+        var replayRes = await replayController.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 4.0m,
+            SubmissionToken = getModel.SubmissionToken
+        });
+        Assert.True(replayRes is ViewResult);
+        Assert.False(replayController.ModelState.IsValid);
+        Assert.Contains("already submitted", replayController.ModelState[string.Empty]?.Errors[0].ErrorMessage);
+        Assert.Equal(1, sendCalls);
+    }
+
+    [UnitTest]
+    public static async Task GetStoreSettingsAndWalletSend_RpcReadFailures_SetLoadFailedFlags()
+    {
+        var failingHandler = new StubHttpMessageHandler(_ =>
+            StubHttpMessageHandler.JsonResponse("Internal Server Error", System.Net.HttpStatusCode.InternalServerError));
+
+        var (settingsController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "store-a", rpcHandler: failingHandler);
+        var settingsView = await settingsController.GetStoreDecredLikePaymentMethod("DCR") as ViewResult;
+        Assert.NotNull(settingsView);
+        var settingsModel = settingsView.Model as DecredStoreViewModel;
+        Assert.NotNull(settingsModel);
+        Assert.True(settingsModel.BalanceLoadFailed, "BalanceLoadFailed must be true when getbalance fails");
+        Assert.True(settingsModel.RecentTransactionsLoadFailed, "RecentTransactionsLoadFailed must be true when listtransactions fails");
+
+        var (sendController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "store-a", rpcHandler: failingHandler);
+        var sendGetView = await sendController.WalletSend("DCR") as ViewResult;
+        Assert.NotNull(sendGetView);
+        var sendGetModel = sendGetView.Model as DecredWalletSendViewModel;
+        Assert.NotNull(sendGetModel);
+        Assert.True(sendGetModel.BalanceLoadFailed);
+
+        var sendPostView = await sendController.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 1.0m
+        });
+        Assert.True(sendPostView is ViewResult);
+        Assert.False(sendController.ModelState.IsValid);
+        var balanceErr = sendController.ModelState[string.Empty]?.Errors[0].ErrorMessage;
+        Assert.Contains("Could not load the current spendable balance", balanceErr);
     }
 }

@@ -107,21 +107,28 @@
                     <div class="d-flex flex-wrap align-items-end justify-content-between gap-3 mb-4">
                         <div>
                             <div class="text-secondary small mb-1">Spendable balance (@Model.AccountName)</div>
-                            <div class="decred-balance-value decred-tabular" data-sensitive>
-                                @Model.SpendableBalance <span class="fs-5 text-secondary fw-normal">@Model.CryptoCode</span>
-                            </div>
-                            @if (Model.TotalBalance != Model.SpendableBalance || Model.UnconfirmedBalance != 0)
+                            @if (Model.BalanceLoadFailed)
                             {
-                                <div class="d-flex flex-wrap gap-3 text-secondary small mt-1 decred-tabular" data-sensitive>
-                                    @if (Model.TotalBalance != Model.SpendableBalance)
-                                    {
-                                        <span>@Model.TotalBalance @Model.CryptoCode total</span>
-                                    }
-                                    @if (Model.UnconfirmedBalance != 0)
-                                    {
-                                        <span>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</span>
-                                    }
+                                <div class="text-warning small">Could not load wallet balance and accounts from dcrwallet.</div>
+                            }
+                            else
+                            {
+                                <div class="decred-balance-value decred-tabular" data-sensitive>
+                                    @Model.SpendableBalance <span class="fs-5 text-secondary fw-normal">@Model.CryptoCode</span>
                                 </div>
+                                @if (Model.TotalBalance != Model.SpendableBalance || Model.UnconfirmedBalance != 0)
+                                {
+                                    <div class="d-flex flex-wrap gap-3 text-secondary small mt-1 decred-tabular" data-sensitive>
+                                        @if (Model.TotalBalance != Model.SpendableBalance)
+                                        {
+                                            <span>@Model.TotalBalance @Model.CryptoCode total</span>
+                                        }
+                                        @if (Model.UnconfirmedBalance != 0)
+                                        {
+                                            <span>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</span>
+                                        }
+                                    </div>
+                                }
                             }
                         </div>
 
@@ -310,11 +317,15 @@
         </form>
 
         @* Recent account transactions (server admins only) *@
-        @if (Model.IsServerAdmin && (Model.WalletAvailable || Model.RecentTransactions.Count > 0))
+        @if (Model.IsServerAdmin && (Model.WalletAvailable || Model.RecentTransactions.Count > 0 || Model.RecentTransactionsLoadFailed))
         {
             <h3 class="settings-section__heading">Recent Transactions</h3>
             <div class="settings-section">
-                @if (Model.RecentTransactions.Count == 0)
+                @if (Model.RecentTransactionsLoadFailed)
+                {
+                    <p class="text-warning mb-0">Could not load recent transactions for account '@Model.AccountName' from dcrwallet.</p>
+                }
+                else if (Model.RecentTransactions.Count == 0)
                 {
                     <p class="text-secondary mb-0">No transactions yet in account '@Model.AccountName'.</p>
                 }

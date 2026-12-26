@@ -1,0 +1,25 @@
+# Optional custom fragment to pin btcpayserver's dcrwallet RPC connection to
+# dcrwallet's public rpc.cert via a dedicated cert-only volume (btcpayserver
+# never mounts wallet.db or rpc.key).
+# Copy to:
+#   $BTCPAY_BASE_DIRECTORY/btcpayserver-docker/docker-compose-generator/docker-fragments/opt-decred-tls-pin.custom.yml
+# Enable with:
+#   btcpay-fragments add opt-decred-tls-pin.custom
+
+services:
+  dcrwallet:
+    environment:
+      DCRWALLET_RPC_CERT: /rpc-cert/rpc.cert
+    volumes:
+      - "dcr_rpc_cert:/rpc-cert"
+
+  btcpayserver:
+    environment:
+      BTCPAY_DCR_RPC_CERT: /etc/dcrwallet/rpc.cert
+    volumes:
+      - "dcr_rpc_cert:/etc/dcrwallet:ro"
+
+volumes:
+  dcr_rpc_cert:
+required:
+  - "decred.custom"

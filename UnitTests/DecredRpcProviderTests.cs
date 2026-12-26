@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.Decred.Configuration;
 using BTCPayServer.Plugins.Decred.Services;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json.Linq;
 
@@ -160,5 +164,53 @@ public static class DecredRpcProviderTests
         Assert.False(summary.Synced);
         Assert.Equal(1234L, summary.WalletHeight);
         Assert.Equal(0.425f, summary.HeadersFetchProgress);
+    }
+
+    sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception,
+            Func<TState, Exception, string> formatter) => Entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    [UnitTest]
+    public static void Constructor_LogsWarningWhenTlsUnpinnedOrCleartextHttp()
+    {
+        var unpinnedConfig = new DecredLikeConfiguration();
+        unpinnedConfig.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://dcrwallet:9110")
+        };
+        var unpinnedLogger = new RecordingLogger<DecredRpcProvider>();
+        _ = new DecredRpcProvider(unpinnedConfig, new FixedHttpClientFactory(new HttpClient()), unpinnedLogger);
+        Assert.Equal(1, unpinnedLogger.Entries.Count);
+        Assert.Equal(LogLevel.Warning, unpinnedLogger.Entries[0].Level);
+        Assert.Contains("BTCPAY_DCR_RPC_CERT", unpinnedLogger.Entries[0].Message);
+
+        var httpConfig = new DecredLikeConfiguration();
+        httpConfig.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("http://dcrwallet:9110")
+        };
+        var httpLogger = new RecordingLogger<DecredRpcProvider>();
+        _ = new DecredRpcProvider(httpConfig, new FixedHttpClientFactory(new HttpClient()), httpLogger);
+        Assert.Equal(1, httpLogger.Entries.Count);
+        Assert.Equal(LogLevel.Warning, httpLogger.Entries[0].Level);
+        Assert.Contains("cleartext", httpLogger.Entries[0].Message);
+
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var req = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        var pinnedConfig = new DecredLikeConfiguration();
+        pinnedConfig.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://dcrwallet:9110"),
+            RpcCertificate = cert
+        };
+        var pinnedLogger = new RecordingLogger<DecredRpcProvider>();
+        _ = new DecredRpcProvider(pinnedConfig, new FixedHttpClientFactory(new HttpClient()), pinnedLogger);
+        Assert.Equal(0, pinnedLogger.Entries.Count);
     }
 }

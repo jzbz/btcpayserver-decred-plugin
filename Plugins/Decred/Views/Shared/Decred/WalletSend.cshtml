@@ -23,7 +23,8 @@
     </style>
 }
 
-<form method="post" asp-antiforgery="true">
+<form id="DecredWalletSendForm" method="post" asp-antiforgery="true">
+    <input type="hidden" asp-for="SubmissionToken" />
     <div class="sticky-header align-items-start">
         <div class="d-flex flex-column gap-1 flex-grow-1">
             <div class="d-flex align-items-center gap-2">
@@ -58,21 +59,28 @@
             <h3 class="settings-section__heading">Balance</h3>
             <div class="settings-section">
                 <div class="text-secondary small mb-1">Spendable in account '@Model.AccountName'</div>
-                <div class="decred-balance-value decred-tabular" data-sensitive>
-                    @Model.SpendableBalance <span class="fs-5 text-secondary fw-normal">@Model.CryptoCode</span>
-                </div>
-                @if (Model.TotalBalance != Model.SpendableBalance || Model.UnconfirmedBalance != 0)
+                @if (Model.BalanceLoadFailed)
                 {
-                    <div class="d-flex flex-wrap gap-3 text-secondary small mt-1 decred-tabular" data-sensitive>
-                        @if (Model.TotalBalance != Model.SpendableBalance)
-                        {
-                            <span>@Model.TotalBalance @Model.CryptoCode total</span>
-                        }
-                        @if (Model.UnconfirmedBalance != 0)
-                        {
-                            <span>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</span>
-                        }
+                    <div class="text-warning small">Could not load current balance from dcrwallet.</div>
+                }
+                else
+                {
+                    <div class="decred-balance-value decred-tabular" data-sensitive>
+                        @Model.SpendableBalance <span class="fs-5 text-secondary fw-normal">@Model.CryptoCode</span>
                     </div>
+                    @if (Model.TotalBalance != Model.SpendableBalance || Model.UnconfirmedBalance != 0)
+                    {
+                        <div class="d-flex flex-wrap gap-3 text-secondary small mt-1 decred-tabular" data-sensitive>
+                            @if (Model.TotalBalance != Model.SpendableBalance)
+                            {
+                                <span>@Model.TotalBalance @Model.CryptoCode total</span>
+                            }
+                            @if (Model.UnconfirmedBalance != 0)
+                            {
+                                <span>@Model.UnconfirmedBalance @Model.CryptoCode unconfirmed</span>
+                            }
+                        </div>
+                    }
                 }
             </div>
 
@@ -106,6 +114,20 @@
 @section PageFootContent {
     <script>
         (function () {
+            const form = document.getElementById('DecredWalletSendForm');
+            const submitBtn = document.getElementById('page-primary');
+            if (form && submitBtn) {
+                let submitted = false;
+                form.addEventListener('submit', function (e) {
+                    if (submitted) {
+                        e.preventDefault();
+                        return;
+                    }
+                    submitted = true;
+                    submitBtn.disabled = true;
+                });
+            }
+
             const btn = document.getElementById('DecredUseMaxBtn');
             const input = document.getElementById('Amount');
             if (!btn || !input) return;

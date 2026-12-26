@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
@@ -9,9 +10,34 @@ using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Decred.RPC;
 
-public class JsonRpcClient(Uri rpcUri, HttpClient httpClient)
+public class JsonRpcClient
 {
+    public const int DefaultMaxResponseBytes = 32 * 1024 * 1024;
+    const int MaxJsonDepth = 64;
+    const int ErrorSnippetLength = 200;
+
+    static readonly JsonSerializer Serializer = JsonSerializer.CreateDefault();
+
+    readonly Uri _rpcUri;
+    readonly HttpClient _httpClient;
+    readonly int _maxResponseBytes;
     int _nextId;
+
+    public JsonRpcClient(Uri rpcUri, HttpClient httpClient)
+        : this(rpcUri, httpClient, DefaultMaxResponseBytes)
+    {
+    }
+
+    internal JsonRpcClient(Uri rpcUri, HttpClient httpClient, int maxResponseBytes)
+    {
+        ArgumentNullException.ThrowIfNull(rpcUri);
+        ArgumentNullException.ThrowIfNull(httpClient);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
+
+        _rpcUri = rpcUri;
+        _httpClient = httpClient;
+        _maxResponseBytes = maxResponseBytes;
+    }
 
     public async Task<T?> SendCommandAsync<T>(string method, object[]? parameters = null,
         CancellationToken cancellationToken = default)
@@ -26,24 +52,80 @@ public class JsonRpcClient(Uri rpcUri, HttpClient httpClient)
         };
 
         using var content = new StringContent(request.ToString(Formatting.None), Encoding.UTF8, "application/json");
-        using var response = await httpClient.PostAsync(rpcUri, content, cancellationToken);
-        var responseString = await response.Content.ReadAsStringAsync(cancellationToken);
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _rpcUri) { Content = content };
+        using var response = await _httpClient.SendAsync(
+            httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 
-        JObject responseJson;
+        var statusCode = (int)response.StatusCode;
+        using var responseBuffer = await ReadBoundedResponseAsync(response, statusCode, cancellationToken);
+
+        JToken? errorToken = null;
+        T? result = default;
+
         try
         {
-            responseJson = JObject.Parse(responseString);
+            responseBuffer.Position = 0;
+            using var streamReader = new StreamReader(
+                responseBuffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+            using var jsonReader = new JsonTextReader(streamReader)
+            {
+                MaxDepth = MaxJsonDepth,
+                CloseInput = false
+            };
+
+            if (!jsonReader.Read() || jsonReader.TokenType != JsonToken.StartObject)
+                throw new JsonReaderException("Expected JSON-RPC response object.");
+
+            while (jsonReader.Read())
+            {
+                if (jsonReader.TokenType == JsonToken.EndObject)
+                    break;
+
+                if (jsonReader.TokenType != JsonToken.PropertyName)
+                    throw new JsonReaderException($"Unexpected token {jsonReader.TokenType} in JSON-RPC envelope.");
+
+                var propertyName = (string?)jsonReader.Value;
+                if (!jsonReader.Read())
+                    throw new JsonReaderException("Unexpected end of JSON-RPC response.");
+
+                if (string.Equals(propertyName, "error", StringComparison.Ordinal))
+                {
+                    if (jsonReader.TokenType != JsonToken.Null)
+                        errorToken = JToken.ReadFrom(jsonReader);
+                }
+                else if (string.Equals(propertyName, "result", StringComparison.Ordinal))
+                {
+                    if (jsonReader.TokenType == JsonToken.Null)
+                    {
+                        result = default;
+                    }
+                    else if (errorToken != null)
+                    {
+                        jsonReader.Skip();
+                    }
+                    else
+                    {
+                        result = Serializer.Deserialize<T>(jsonReader);
+                    }
+                }
+                else
+                {
+                    jsonReader.Skip();
+                }
+            }
+
+            if (jsonReader.Read())
+                throw new JsonReaderException("Unexpected trailing content after JSON-RPC response object.");
         }
         catch (JsonReaderException)
         {
             // dcrwallet returns JSON-RPC errors as JSON, but transport-level
             // failures (bad credentials, wrong endpoint) come back as plain text.
-            var body = responseString.Length > 200 ? responseString[..200] : responseString;
-            throw new JsonRpcException((int)response.StatusCode,
-                $"Non-JSON response from wallet (HTTP {(int)response.StatusCode}): {body}");
+            var body = ReadErrorSnippet(responseBuffer);
+            throw new JsonRpcException(statusCode,
+                $"Non-JSON response from wallet (HTTP {statusCode}): {body}");
         }
 
-        var errorToken = responseJson["error"];
         if (errorToken != null && errorToken.Type != JTokenType.Null)
         {
             if (errorToken is JObject errorObj)
@@ -64,13 +146,64 @@ public class JsonRpcClient(Uri rpcUri, HttpClient httpClient)
         // with no error object comes from something in between (a proxy, an
         // ingress). Its body is not a result and must not be read as one.
         if (!response.IsSuccessStatusCode)
-            throw new JsonRpcException((int)response.StatusCode,
-                $"Wallet returned HTTP {(int)response.StatusCode} without a JSON-RPC error");
+            throw new JsonRpcException(statusCode,
+                $"Wallet returned HTTP {statusCode} without a JSON-RPC error");
 
-        var result = responseJson["result"];
-        if (result == null || result.Type == JTokenType.Null)
-            return default;
-        return result.ToObject<T>();
+        return result;
+    }
+
+    async Task<MemoryStream> ReadBoundedResponseAsync(
+        HttpResponseMessage response, int statusCode, CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentLength is long contentLength &&
+            contentLength > _maxResponseBytes)
+        {
+            throw new JsonRpcException(statusCode,
+                $"Wallet response exceeded maximum allowed size of {_maxResponseBytes} bytes");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var initialCapacity = response.Content.Headers.ContentLength is long len && len > 0
+            ? (int)Math.Min(len, 64 * 1024)
+            : 4096;
+        var buffer = new MemoryStream(initialCapacity);
+        try
+        {
+            var chunk = new byte[8192];
+            long totalRead = 0;
+            while (true)
+            {
+                var read = await stream.ReadAsync(chunk, cancellationToken);
+                if (read == 0)
+                    break;
+
+                totalRead += read;
+                if (totalRead > _maxResponseBytes)
+                {
+                    throw new JsonRpcException(statusCode,
+                        $"Wallet response exceeded maximum allowed size of {_maxResponseBytes} bytes");
+                }
+
+                buffer.Write(chunk, 0, read);
+            }
+
+            return buffer;
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+    }
+
+    static string ReadErrorSnippet(MemoryStream responseBuffer)
+    {
+        responseBuffer.Position = 0;
+        using var snippetReader = new StreamReader(
+            responseBuffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 512, leaveOpen: true);
+        var chars = new char[ErrorSnippetLength];
+        var read = snippetReader.ReadBlock(chars, 0, chars.Length);
+        return new string(chars, 0, read);
     }
 
     public Task SendCommandAsync(string method, object[]? parameters = null,

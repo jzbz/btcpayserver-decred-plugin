@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -18,6 +19,7 @@ public sealed class DecredRateProvider : IRateProvider
 {
     public const string ProviderId = "decred";
     public const string HttpClientName = "DCRrates";
+    internal const int DefaultMaxResponseBytes = 1024 * 1024;
 
     public const string KrakenTickerUrl = "https://api.kraken.com/0/public/Ticker?pair=DCRUSD,XXBTZUSD";
     public const string CoinGeckoPriceUrl = "https://api.coingecko.com/api/v3/simple/price?ids=decred&vs_currencies=usd,btc";
@@ -32,11 +34,22 @@ public sealed class DecredRateProvider : IRateProvider
 
     readonly IHttpClientFactory _httpClientFactory;
     readonly ILogger<DecredRateProvider> _logger;
+    readonly int _maxResponseBytes;
 
     public DecredRateProvider(IHttpClientFactory httpClientFactory, ILogger<DecredRateProvider>? logger = null)
+        : this(httpClientFactory, logger, DefaultMaxResponseBytes)
     {
+    }
+
+    internal DecredRateProvider(
+        IHttpClientFactory httpClientFactory,
+        ILogger<DecredRateProvider>? logger,
+        int maxResponseBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _logger = logger ?? NullLogger<DecredRateProvider>.Instance;
+        _maxResponseBytes = maxResponseBytes;
     }
 
     public RateSourceInfo RateSourceInfo => new(
@@ -86,7 +99,7 @@ public sealed class DecredRateProvider : IRateProvider
             $"Unable to fetch DCR rates from any configured source ({string.Join("; ", errors ?? [])}).");
     }
 
-    static async Task<PairRate[]> FetchKrakenAsync(HttpClient client, CancellationToken cancellationToken)
+    async Task<PairRate[]> FetchKrakenAsync(HttpClient client, CancellationToken cancellationToken)
     {
         using var doc = await GetJsonAsync(client, KrakenTickerUrl, cancellationToken);
         var root = doc.RootElement;
@@ -130,7 +143,7 @@ public sealed class DecredRateProvider : IRateProvider
         return CreateValidatedBidAsk(bid, ask, label);
     }
 
-    static async Task<PairRate[]> FetchCoinGeckoAsync(HttpClient client, CancellationToken cancellationToken)
+    async Task<PairRate[]> FetchCoinGeckoAsync(HttpClient client, CancellationToken cancellationToken)
     {
         using var doc = await GetJsonAsync(client, CoinGeckoPriceUrl, cancellationToken);
         var root = doc.RootElement;
@@ -149,7 +162,7 @@ public sealed class DecredRateProvider : IRateProvider
         ];
     }
 
-    static async Task<PairRate[]> FetchCoinPaprikaAsync(HttpClient client, CancellationToken cancellationToken)
+    async Task<PairRate[]> FetchCoinPaprikaAsync(HttpClient client, CancellationToken cancellationToken)
     {
         using var doc = await GetJsonAsync(client, CoinPaprikaTickerUrl, cancellationToken);
         var root = doc.RootElement;
@@ -170,14 +183,17 @@ public sealed class DecredRateProvider : IRateProvider
         ];
     }
 
-    static async Task<PairRate[]> FetchKuCoinAsync(HttpClient client, CancellationToken cancellationToken)
+    // KuCoin and Gate.io only list USDT pairs (not fiat USD). As 4th/5th
+    // emergency fallbacks behind three USD sources, USDT is treated as a USD
+    // proxy for DCR_USD while DCR_BTC cancels USDT out cleanly.
+    async Task<PairRate[]> FetchKuCoinAsync(HttpClient client, CancellationToken cancellationToken)
     {
         var dcrUsdt = await FetchKuCoinTickerAsync(client, KuCoinDcrUsdtUrl, "KuCoin DCR-USDT", cancellationToken);
         var btcUsdt = await FetchKuCoinTickerAsync(client, KuCoinBtcUsdtUrl, "KuCoin BTC-USDT", cancellationToken);
         return CreateCrossRatePairRates(dcrUsdt, btcUsdt);
     }
 
-    static async Task<BidAsk> FetchKuCoinTickerAsync(
+    async Task<BidAsk> FetchKuCoinTickerAsync(
         HttpClient client, string url, string label, CancellationToken cancellationToken)
     {
         using var doc = await GetJsonAsync(client, url, cancellationToken);
@@ -195,14 +211,14 @@ public sealed class DecredRateProvider : IRateProvider
         return CreateValidatedBidAsk(bid, ask, label);
     }
 
-    static async Task<PairRate[]> FetchGateIoAsync(HttpClient client, CancellationToken cancellationToken)
+    async Task<PairRate[]> FetchGateIoAsync(HttpClient client, CancellationToken cancellationToken)
     {
         var dcrUsdt = await FetchGateIoTickerAsync(client, GateIoDcrUsdtUrl, "DCR_USDT", cancellationToken);
         var btcUsdt = await FetchGateIoTickerAsync(client, GateIoBtcUsdtUrl, "BTC_USDT", cancellationToken);
         return CreateCrossRatePairRates(dcrUsdt, btcUsdt);
     }
 
-    static async Task<BidAsk> FetchGateIoTickerAsync(
+    async Task<BidAsk> FetchGateIoTickerAsync(
         HttpClient client, string url, string expectedPair, CancellationToken cancellationToken)
     {
         using var doc = await GetJsonAsync(client, url, cancellationToken);
@@ -233,7 +249,7 @@ public sealed class DecredRateProvider : IRateProvider
         return CreateValidatedBidAsk(bid, ask, $"Gate.io {expectedPair}");
     }
 
-    static async Task<JsonDocument> GetJsonAsync(
+    async Task<JsonDocument> GetJsonAsync(
         HttpClient client, string url, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -241,8 +257,28 @@ public sealed class DecredRateProvider : IRateProvider
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
+
+        // Enforce the byte cap on the decompressed stream so neither oversized
+        // responses nor gzip/brotli decompression bombs can exhaust host memory.
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[8192];
+        long totalRead = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk, cancellationToken);
+            if (read == 0)
+                break;
+
+            totalRead += read;
+            if (totalRead > _maxResponseBytes)
+                throw new FormatException(
+                    $"Rate response from {url} exceeded maximum size of {_maxResponseBytes} bytes.");
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        return JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
     }
 
     static PairRate[] CreateCrossRatePairRates(BidAsk dcrUsd, BidAsk btcUsd)

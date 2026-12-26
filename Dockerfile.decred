@@ -33,15 +33,22 @@ RUN TARBALL="decred-${TARGETOS}-${TARGETARCH}-v${DECRED_VERSION}.tar.gz" && \
 
 FROM debian:trixie-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 10001 -r decred && \
+    useradd -u 10001 -g decred -r -m -d /home/decred -s /usr/sbin/nologin decred && \
+    mkdir -p /home/decred/.dcrwallet /rpc-cert && \
+    chown -R decred:decred /home/decred /rpc-cert
 
 COPY --from=builder /tmp/decred/dcrwallet /usr/local/bin/
 COPY --from=builder /tmp/decred/dcrctl /usr/local/bin/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
-VOLUME ["/root/.dcrwallet"]
+ENV HOME=/home/decred
+VOLUME ["/home/decred/.dcrwallet"]
+
+USER decred
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["dcrwallet"]

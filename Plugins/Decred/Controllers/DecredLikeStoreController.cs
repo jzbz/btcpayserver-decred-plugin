@@ -30,9 +30,11 @@ public class DecredLikeStoreController(
     StoreRepository storeRepo,
     IAuthorizationService authorizationService,
     ILogger<DecredLikeStoreController> logger,
-    IDecredAccountAssignmentStore? accountStore = null) : Controller
+    IDecredAccountAssignmentStore? accountStore = null,
+    DecredSendTracker? sendTracker = null) : Controller
 {
     const string ReceiveAddressTempDataKey = "DecredReceiveAddress";
+    readonly DecredSendTracker _sendTracker = sendTracker ?? new DecredSendTracker();
 
     async Task<bool> IsServerAdminAsync() =>
         (await authorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
@@ -141,10 +143,10 @@ public class DecredLikeStoreController(
 
         StoreData.SetPaymentMethodConfig(pmi, JObject.FromObject(promptDetails));
 
+        await storeRepo.UpdateStore(StoreData);
+
         if (isServerAdmin && accountStore != null)
             await accountStore.SetAssignedAccountAsync(StoreData.Id, cryptoCode, accountName);
-
-        await storeRepo.UpdateStore(StoreData);
 
         TempData[WellKnownTempData.SuccessMessage] = $"{cryptoCode} payment method updated.";
         return RedirectToSettings(cryptoCode);
@@ -231,7 +233,8 @@ public class DecredLikeStoreController(
         var model = new DecredWalletSendViewModel
         {
             CryptoCode = cryptoCode,
-            AccountName = await GetConfiguredAccountAsync(cryptoCode)
+            AccountName = await GetConfiguredAccountAsync(cryptoCode),
+            SubmissionToken = _sendTracker.IssueSubmissionToken()
         };
         await PopulateBalance(walletClient, model, HttpContext.RequestAborted);
 
@@ -259,9 +262,16 @@ public class DecredLikeStoreController(
         if (model.Amount <= 0)
             ModelState.AddModelError(nameof(model.Amount), "Amount must be greater than zero.");
 
-        if (model.Amount > model.SpendableBalance)
+        if (model.BalanceLoadFailed)
+        {
+            ModelState.AddModelError(string.Empty,
+                "Could not load the current spendable balance from dcrwallet. Check wallet connectivity before retrying.");
+        }
+        else if (model.Amount > model.SpendableBalance)
+        {
             ModelState.AddModelError(nameof(model.Amount),
                 $"Amount exceeds the spendable balance of account '{model.AccountName}'.");
+        }
 
         // Validate address via dcrwallet.
         if (!string.IsNullOrWhiteSpace(model.DestinationAddress))
@@ -280,40 +290,65 @@ public class DecredLikeStoreController(
         }
 
         if (!ModelState.IsValid)
-            return View("Decred/WalletSend", model);
-
-        try
         {
-            // sendtoaddress only spends the "default" account; sendfrom spends the
-            // account the store is actually configured to receive into. Intentionally
-            // do not pass RequestAborted so a client disconnect mid-send cannot drop
-            // the returned txid after broadcast.
-            var txid = await walletClient.SendFromAsync(
-                model.AccountName, model.DestinationAddress!, model.Amount);
+            if (string.IsNullOrWhiteSpace(model.SubmissionToken))
+                model.SubmissionToken = _sendTracker.IssueSubmissionToken();
+            return View("Decred/WalletSend", model);
+        }
 
-            // Without a transaction ID there is nothing to show that a send happened.
-            if (string.IsNullOrEmpty(txid))
+        var submissionToken = model.SubmissionToken;
+        var acquireResult = _sendTracker.TryAcquire(
+            cryptoCode, model.AccountName, submissionToken, out var sendLease);
+        if (acquireResult != DecredSendAcquireResult.Acquired)
+        {
+            var errorMessage = acquireResult == DecredSendAcquireResult.DuplicateSubmission
+                ? "This send request was already submitted. Check the wallet balance and recent transactions before sending again."
+                : $"A transaction is already being sent from account '{model.AccountName}'. Wait for it to finish and check the wallet balance before retrying.";
+            ModelState.AddModelError(string.Empty, errorMessage);
+            model.SubmissionToken = _sendTracker.IssueSubmissionToken();
+            return View("Decred/WalletSend", model);
+        }
+
+        using (sendLease)
+        {
+            try
             {
-                ModelState.AddModelError(string.Empty, "Send failed: the wallet returned no transaction ID.");
+                // sendtoaddress only spends the "default" account; sendfrom spends the
+                // account the store is actually configured to receive into. Intentionally
+                // do not pass RequestAborted so a client disconnect mid-send cannot drop
+                // the returned txid after broadcast.
+                var txid = await walletClient.SendFromAsync(
+                    model.AccountName, model.DestinationAddress!, model.Amount);
+
+                // Without a transaction ID there is nothing to show that a send happened.
+                if (string.IsNullOrEmpty(txid))
+                {
+                    ModelState.AddModelError(string.Empty, "Send failed: the wallet returned no transaction ID.");
+                    model.SubmissionToken = _sendTracker.IssueSubmissionToken();
+                    return View("Decred/WalletSend", model);
+                }
+
+                _sendTracker.MarkTokenConsumed(submissionToken);
+                TempData[WellKnownTempData.SuccessMessage] = $"Transaction sent. TxID: {txid}";
+                return RedirectToAction(nameof(WalletSend), new { cryptoCode });
+            }
+            catch (JsonRpcException ex)
+            {
+                ModelState.AddModelError(string.Empty, $"Send failed: {ex.Message}");
+                model.SubmissionToken = _sendTracker.IssueSubmissionToken();
                 return View("Decred/WalletSend", model);
             }
-
-            TempData[WellKnownTempData.SuccessMessage] = $"Transaction sent. TxID: {txid}";
-            return RedirectToAction(nameof(WalletSend), new { cryptoCode });
-        }
-        catch (JsonRpcException ex)
-        {
-            ModelState.AddModelError(string.Empty, $"Send failed: {ex.Message}");
-            return View("Decred/WalletSend", model);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Transport error sending {CryptoCode} from account {AccountName}",
-                cryptoCode, model.AccountName);
-            ModelState.AddModelError(string.Empty,
-                "Could not confirm whether the transaction was broadcast due to a wallet communication error. " +
-                "Check the wallet balance and recent transactions before retrying.");
-            return View("Decred/WalletSend", model);
+            catch (Exception ex)
+            {
+                _sendTracker.MarkTokenConsumed(submissionToken);
+                logger.LogWarning(ex, "Transport error sending {CryptoCode} from account {AccountName}",
+                    cryptoCode, model.AccountName);
+                ModelState.AddModelError(string.Empty,
+                    "Could not confirm whether the transaction was broadcast due to a wallet communication error. " +
+                    "Check the wallet balance and recent transactions before retrying.");
+                model.SubmissionToken = _sendTracker.IssueSubmissionToken();
+                return View("Decred/WalletSend", model);
+            }
         }
     }
 
@@ -358,7 +393,10 @@ public class DecredLikeStoreController(
         {
             var balance = await walletClient.GetBalanceAsync(cancellationToken);
             if (balance?.Balances == null)
+            {
+                model.BalanceLoadFailed = true;
                 return;
+            }
 
             model.AvailableAccounts = balance.Balances
                 .Where(b => !string.IsNullOrEmpty(b.AccountName))
@@ -380,7 +418,8 @@ public class DecredLikeStoreController(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "Failed to fetch {CryptoCode} accounts for settings view", cryptoCode);
+            model.BalanceLoadFailed = true;
+            logger.LogWarning(ex, "Failed to fetch {CryptoCode} accounts for settings view", cryptoCode);
         }
     }
 
@@ -401,7 +440,8 @@ public class DecredLikeStoreController(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "Failed to fetch recent {CryptoCode} transactions for account {AccountName}",
+            model.RecentTransactionsLoadFailed = true;
+            logger.LogWarning(ex, "Failed to fetch recent {CryptoCode} transactions for account {AccountName}",
                 cryptoCode, model.AccountName);
         }
     }
@@ -412,14 +452,20 @@ public class DecredLikeStoreController(
         try
         {
             var balance = await walletClient.GetBalanceAsync(cancellationToken);
-            var account = balance?.Balances?.FirstOrDefault(b => b.AccountName == model.AccountName);
+            if (balance?.Balances == null)
+            {
+                model.BalanceLoadFailed = true;
+                return;
+            }
+            var account = balance.Balances.FirstOrDefault(b => b.AccountName == model.AccountName);
             model.SpendableBalance = account?.Spendable ?? 0;
             model.TotalBalance = account?.Total ?? 0;
             model.UnconfirmedBalance = account?.Unconfirmed ?? 0;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "Failed to fetch {CryptoCode} wallet balance", model.CryptoCode);
+            model.BalanceLoadFailed = true;
+            logger.LogWarning(ex, "Failed to fetch {CryptoCode} wallet balance", model.CryptoCode);
         }
     }
 }
@@ -438,6 +484,8 @@ public class DecredStoreViewModel
     public decimal SpendableBalance { get; set; }
     public decimal TotalBalance { get; set; }
     public decimal UnconfirmedBalance { get; set; }
+    public bool BalanceLoadFailed { get; set; }
+    public bool RecentTransactionsLoadFailed { get; set; }
     public string? GeneratedReceiveAddress { get; set; }
     public List<DecredAccountOption> AvailableAccounts { get; set; } = [];
     public List<ListTransactionsEntry> RecentTransactions { get; set; } = [];
@@ -456,7 +504,9 @@ public class DecredWalletSendViewModel
     public string AccountName { get; set; } = DecredPaymentPromptDetails.DefaultAccountName;
     public string? DestinationAddress { get; set; }
     public decimal Amount { get; set; }
+    public string? SubmissionToken { get; set; }
     public decimal SpendableBalance { get; set; }
     public decimal TotalBalance { get; set; }
     public decimal UnconfirmedBalance { get; set; }
+    public bool BalanceLoadFailed { get; set; }
 }

@@ -252,4 +252,34 @@ public static class DecredPaymentMethodHandlerTests
         var details = handler.ParsePaymentPromptDetails(context.Prompt.Details) as DecredPaymentPromptDetails;
         Assert.Equal("assigned-acct", details!.AccountName);
     }
+
+    [UnitTest]
+    public static async Task BackfillStoresAsync_BackfillsLegacyStoresWithoutOverwritingAuthoritativeOrUnconfigured()
+    {
+        var accountStore = new InMemoryAccountStore();
+        await accountStore.SetAssignedAccountAsync("store-authoritative", "DCR", "kept-acct");
+
+        var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
+        var handler = new DecredLikePaymentMethodHandler(network, null, accountStore);
+        var handlers = new PaymentMethodHandlerDictionary([handler]);
+        var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
+
+        var legacyStore = new StoreData { Id = "store-legacy" };
+        legacyStore.SetPaymentMethodConfig(pmi, JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "  legacy-acct  " }));
+
+        var authoritativeStore = new StoreData { Id = "store-authoritative" };
+        authoritativeStore.SetPaymentMethodConfig(pmi, JObject.FromObject(new DecredPaymentPromptDetails { AccountName = "stale-blob-acct" }));
+
+        var unconfiguredStore = new StoreData { Id = "store-new" };
+
+        var count = await DecredAccountAssignmentBackfillService.BackfillStoresAsync(
+            [legacyStore, authoritativeStore, unconfiguredStore],
+            handlers,
+            accountStore);
+
+        Assert.Equal(1, count);
+        Assert.Equal("legacy-acct", await accountStore.GetAssignedAccountAsync("store-legacy", "DCR"));
+        Assert.Equal("kept-acct", await accountStore.GetAssignedAccountAsync("store-authoritative", "DCR"));
+        Assert.Null(await accountStore.GetAssignedAccountAsync("store-new", "DCR"));
+    }
 }

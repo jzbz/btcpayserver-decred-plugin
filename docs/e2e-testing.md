@@ -176,7 +176,7 @@ The plugin is connected to the `trading1` wallet. First, test generating a recei
    - Enter the address and an amount (or test the **Max** button to populate the spendable balance), then click **Send Transaction**.
    - Confirm a success status banner with the transaction ID appears.
 
-Note: the harness `trading1` wallet is already unlocked, so sending works without setting `BTCPAY_DCR_WALLET_PASSPHRASE`. In production Docker deployments, that env var must be set in `.env`.
+Note: the harness `trading1` wallet is already unlocked, so sending works without setting `BTCPAY_DCR_WALLET_PASSPHRASE`. In production Docker deployments, that env var must be set in `.env.decred-wallet` (see [README.md](../README.md)).
 
 ## Troubleshooting
 

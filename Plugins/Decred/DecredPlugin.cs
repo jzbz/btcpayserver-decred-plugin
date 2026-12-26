@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using BTCPayServer.Abstractions.Contracts;
+using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Abstractions.Services;
 using BTCPayServer.Hosting;
@@ -74,7 +75,9 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         ConfigureDecredRates(services);
 
         services.AddSingleton<DecredRpcProvider>();
+        services.AddSingleton<DecredSendTracker>();
         services.AddSingleton<IDecredAccountAssignmentStore, StoreRepositoryDecredAccountAssignmentStore>();
+        services.AddStartupTask<DecredAccountAssignmentBackfillService>();
         services.AddHostedService<DecredLikeSummaryUpdaterHostedService>();
         services.AddHostedService<DecredListener>();
 

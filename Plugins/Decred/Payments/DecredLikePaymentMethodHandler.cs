@@ -16,6 +16,7 @@ public class DecredLikePaymentMethodHandler(
     IDecredAccountAssignmentStore? accountStore = null) : IPaymentMethodHandler
 {
     public PaymentMethodId PaymentMethodId { get; } = PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode);
+    internal string CryptoCode => network.CryptoCode;
 
     public JsonSerializer Serializer { get; } = new();
 

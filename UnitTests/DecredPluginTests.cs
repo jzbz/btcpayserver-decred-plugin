@@ -6,8 +6,10 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Decred.Configuration;
+using BTCPayServer.Plugins.Decred.Services;
 using BTCPayServer.Services;
 using Microsoft.Extensions.DependencyInjection;
 using NBitcoin;
@@ -148,6 +150,12 @@ public static class DecredPluginTests
         Assert.Equal("https://dcrdata.decred.org/tx/{0}", (string)getLink.Invoke(null, [null]));
         Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Testnet]));
         Assert.Equal("https://testnet.dcrdata.org/tx/{0}", (string)getLink.Invoke(null, [ChainName.Regtest]));
+
+        Assert.True(services.Any(d => d.ServiceType == typeof(DecredSendTracker)),
+            "DecredPlugin must register DecredSendTracker singleton");
+        Assert.True(services.Any(d => d.ServiceType == typeof(IStartupTask) &&
+                d.ImplementationType == typeof(DecredAccountAssignmentBackfillService)),
+            "DecredPlugin must register DecredAccountAssignmentBackfillService startup task");
     }
 
     [UnitTest]

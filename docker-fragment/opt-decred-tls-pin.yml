@@ -12,8 +12,16 @@ services:
       DCRWALLET_RPC_CERT: /rpc-cert/rpc.cert
     volumes:
       - "dcr_rpc_cert:/rpc-cert"
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /rpc-cert/rpc.cert"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
 
   btcpayserver:
+    depends_on:
+      dcrwallet:
+        condition: service_healthy
     environment:
       BTCPAY_DCR_RPC_CERT: /etc/dcrwallet/rpc.cert
     volumes:

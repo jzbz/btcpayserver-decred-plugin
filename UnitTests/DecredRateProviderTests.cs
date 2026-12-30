@@ -153,7 +153,8 @@ public static class DecredRateProviderTests
         var provider = CreateProvider(req =>
         {
             var url = req.RequestUri!.AbsoluteUri;
-            requestedUrls.Add(url);
+            lock (requestedUrls)
+                requestedUrls.Add(url);
             if (url == DecredRateProvider.KuCoinDcrUsdtUrl)
                 return StubHttpMessageHandler.JsonResponse(ValidKuCoinDcrJson);
             if (url == DecredRateProvider.KuCoinBtcUsdtUrl)
@@ -164,8 +165,8 @@ public static class DecredRateProviderTests
         var rates = await provider.GetRatesAsync(CancellationToken.None);
 
         Assert.Equal(5, requestedUrls.Count);
-        Assert.Equal(DecredRateProvider.KuCoinDcrUsdtUrl, requestedUrls[3]);
-        Assert.Equal(DecredRateProvider.KuCoinBtcUsdtUrl, requestedUrls[4]);
+        Assert.True(requestedUrls.Contains(DecredRateProvider.KuCoinDcrUsdtUrl));
+        Assert.True(requestedUrls.Contains(DecredRateProvider.KuCoinBtcUsdtUrl));
 
         var dcrUsd = FindPair(rates, "DCR", "USD");
         Assert.Equal(7.29m, dcrUsd.BidAsk.Bid);
@@ -177,13 +178,14 @@ public static class DecredRateProviderTests
     }
 
     [UnitTest]
-    public static async Task GetRatesAsync_KuCoinReturnsNullData_FallsBackToGateIoWithoutExtraCall()
+    public static async Task GetRatesAsync_KuCoinReturnsNullData_FallsBackToGateIo()
     {
         var requestedUrls = new List<string>();
         var provider = CreateProvider(req =>
         {
             var url = req.RequestUri!.AbsoluteUri;
-            requestedUrls.Add(url);
+            lock (requestedUrls)
+                requestedUrls.Add(url);
             if (url == DecredRateProvider.KuCoinDcrUsdtUrl)
                 return StubHttpMessageHandler.JsonResponse("""{"code":"200000","data":null}""");
             if (url == DecredRateProvider.GateIoDcrUsdtUrl)
@@ -195,10 +197,8 @@ public static class DecredRateProviderTests
 
         var rates = await provider.GetRatesAsync(CancellationToken.None);
 
-        Assert.False(requestedUrls.Contains(DecredRateProvider.KuCoinBtcUsdtUrl),
-            "Should not query KuCoin BTC-USDT when DCR-USDT fails");
-        Assert.Equal(DecredRateProvider.GateIoDcrUsdtUrl, requestedUrls[^2]);
-        Assert.Equal(DecredRateProvider.GateIoBtcUsdtUrl, requestedUrls[^1]);
+        Assert.True(requestedUrls.Contains(DecredRateProvider.GateIoDcrUsdtUrl));
+        Assert.True(requestedUrls.Contains(DecredRateProvider.GateIoBtcUsdtUrl));
 
         var dcrUsd = FindPair(rates, "DCR", "USD");
         Assert.Equal(7.292m, dcrUsd.BidAsk.Bid);
@@ -406,6 +406,7 @@ public static class DecredRateProviderTests
             Assert.NotNull(primary);
             Assert.Null(primary!.ServerCertificateCustomValidationCallback);
             Assert.Equal(DecompressionMethods.All, primary.AutomaticDecompression);
+            Assert.False(primary.AllowAutoRedirect, "DCRrates HttpClient must disable automatic redirects");
         }
         finally
         {
@@ -413,5 +414,67 @@ public static class DecredRateProviderTests
             Environment.SetEnvironmentVariable("BTCPAY_DCR_RPC_USERNAME", oldUser);
             Environment.SetEnvironmentVariable("BTCPAY_DCR_RPC_PASSWORD", oldPass);
         }
+    }
+
+    sealed class StallingRateBodyStream : System.IO.Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
+    sealed class RecordingRateLogger : Microsoft.Extensions.Logging.ILogger<DecredRateProvider>
+    {
+        public List<(Microsoft.Extensions.Logging.LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId,
+            TState state, Exception exception, Func<TState, Exception, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    [UnitTest]
+    public static async Task GetRatesAsync_StalledBodyReadHitsPerSourceTimeoutAndLogsFallback()
+    {
+        var logger = new RecordingRateLogger();
+        var factory = new StubHttpClientFactory(new StubHttpMessageHandler((req, _) =>
+        {
+            var url = req.RequestUri!.AbsoluteUri;
+            if (url == DecredRateProvider.KrakenTickerUrl)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new StallingRateBodyStream())
+                });
+            }
+            if (url == DecredRateProvider.KuCoinDcrUsdtUrl)
+                return Task.FromResult(StubHttpMessageHandler.JsonResponse(ValidKuCoinDcrJson));
+            if (url == DecredRateProvider.KuCoinBtcUsdtUrl)
+                return Task.FromResult(StubHttpMessageHandler.JsonResponse(ValidKuCoinBtcJson));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        }));
+
+        var provider = new DecredRateProvider(
+            factory, logger, DecredRateProvider.DefaultMaxResponseBytes, TimeSpan.FromMilliseconds(120));
+
+        var rates = await provider.GetRatesAsync(CancellationToken.None);
+        Assert.Equal(7.29m, FindPair(rates, "DCR", "USD").BidAsk.Bid);
+        Assert.True(logger.Entries.Any(e =>
+                e.Level == Microsoft.Extensions.Logging.LogLevel.Warning &&
+                e.Message.Contains("USDT-proxy fallback source KuCoin", StringComparison.Ordinal)),
+            "Fallback to a USDT-proxy source must log a warning naming the answering source");
     }
 }

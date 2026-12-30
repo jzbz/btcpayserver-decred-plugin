@@ -8,25 +8,7 @@ namespace BTCPayServer.Plugins.Decred.UnitTests;
 
 public static class DockerWorkflowTests
 {
-    static string FindRepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, ".github", "workflows", "docker.yml")))
-                return dir.FullName;
-            dir = dir.Parent;
-        }
-        // Fallback: search upwards from current working directory
-        dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, ".github", "workflows", "docker.yml")))
-                return dir.FullName;
-            dir = dir.Parent;
-        }
-        throw new InvalidOperationException("Could not locate repository root containing .github/workflows/docker.yml");
-    }
+    static string FindRepoRoot() => TestPaths.FindRepoRoot(".github", "workflows", "docker.yml");
 
     static string ExtractResolveVersionRunBlock(string yaml)
     {
@@ -222,5 +204,10 @@ public static class DockerWorkflowTests
         }
 
         Assert.True(usesCount >= 5, $"Expected at least 5 uses: entries across workflows, found {usesCount}");
+
+        var dockerYaml = File.ReadAllText(Path.Combine(root, ".github", "workflows", "docker.yml"));
+        Assert.False(Regex.IsMatch(dockerYaml, @"^\s*push:\s*$", RegexOptions.Multiline),
+            "docker.yml must trigger via workflow_dispatch instead of overwriting the Decred image on plugin tag pushes");
+        Assert.Contains("actions/attest-build-provenance@", dockerYaml);
     }
 }

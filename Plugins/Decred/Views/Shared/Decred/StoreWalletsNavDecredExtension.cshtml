@@ -11,7 +11,7 @@
 @if (Model.Store != null && DecredConfig.DecredLikeConfigurationItems.ContainsKey("DCR"))
 {
     var pmi = PaymentTypes.CHAIN.GetPaymentMethodId("DCR");
-    var enabled = !Model.Store.GetStoreBlob().IsExcluded(pmi);
+    var enabled = Model.Store.GetPaymentMethodConfig(pmi, onlyEnabled: true) != null;
     var summary = RpcProvider.GetSummary("DCR");
     var status = enabled
         ? (summary is { WalletAvailable: true } ? "enabled" : "disabled")
@@ -32,7 +32,7 @@
     var isServerAdmin = isDecredSection &&
                         (await AuthorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
 
-    <li class="nav-item">
+    <li class="nav-item" permission="@Policies.CanModifyStoreSettings">
         <a class="nav-link @(isSettingsActive ? "active" : "")"
            asp-controller="DecredLikeStore" asp-action="GetStoreDecredLikePaymentMethod"
            asp-route-storeId="@Model.Store.Id" asp-route-cryptoCode="DCR">

@@ -115,24 +115,37 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             var walletUri = Environment.GetEnvironmentVariable(prefix + "WALLET_URI");
             var username = Environment.GetEnvironmentVariable(prefix + "RPC_USERNAME");
             var password = Environment.GetEnvironmentVariable(prefix + "RPC_PASSWORD");
-            var certPath = Environment.GetEnvironmentVariable(prefix + "RPC_CERT");
+            var certPath = Environment.GetEnvironmentVariable(prefix + "RPC_CERT")?.Trim();
 
             if (string.IsNullOrWhiteSpace(walletUri))
                 return config;
 
-            var uri = new Uri(walletUri);
-            var rpcCert = LoadRpcCertificate(certPath);
+            if (!string.IsNullOrEmpty(username) != !string.IsNullOrEmpty(password))
+                throw new InvalidOperationException(
+                    $"BTCPAY_{cryptoCode}_RPC_USERNAME and BTCPAY_{cryptoCode}_RPC_PASSWORD must both be set when configuring RPC authentication.");
 
-            if (rpcCert != null && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            var uri = new Uri(walletUri);
+            var hasCertPath = !string.IsNullOrWhiteSpace(certPath);
+
+            if (hasCertPath && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
                     $"BTCPAY_{cryptoCode}_RPC_CERT requires an https:// BTCPAY_{cryptoCode}_WALLET_URI (got '{uri.Scheme}://').");
+
+            // Load immediately when present so corrupt PEM fails closed at startup;
+            // if the file does not exist yet (e.g., first boot before dcrwallet writes
+            // rpc.cert), retain RpcCertificatePath so the plugin stays enabled and
+            // ValidateServerCertificate fails closed until a valid PEM appears.
+            var rpcCert = hasCertPath && File.Exists(certPath)
+                ? X509Certificate2.CreateFromPem(File.ReadAllText(certPath))
+                : null;
 
             config.DecredLikeConfigurationItems[cryptoCode] = new DecredLikeConfigurationItem
             {
                 WalletRpcUri = uri,
                 Username = username,
                 Password = password,
-                RpcCertificate = rpcCert
+                RpcCertificate = rpcCert,
+                RpcCertificatePath = hasCertPath ? certPath : null
             };
 
             return config;
@@ -144,19 +157,8 @@ public class DecredPlugin : BaseBTCPayServerPlugin
                 var config = provider.GetRequiredService<DecredLikeConfiguration>();
                 var handler = new HttpClientHandler();
                 handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
-                {
-                    // Pin dcrwallet's rpc.cert when configured (BTCPAY_DCR_RPC_CERT).
-                    if (config.DecredLikeConfigurationItems.TryGetValue("DCR", out var item) &&
-                        item.RpcCertificate != null)
-                    {
-                        return cert != null &&
-                            cert.RawData.AsSpan().SequenceEqual(item.RpcCertificate.RawData);
-                    }
-
-                    // dcrd/dcrwallet use self-signed TLS certs; without a pinned cert
-                    // accept any, as the RPC endpoint lives on a private network.
-                    return true;
-                };
+                    config.DecredLikeConfigurationItems.TryGetValue("DCR", out var item) &&
+                    item.ValidateServerCertificate(cert);
                 return handler;
             })
             .ConfigureHttpClient((provider, client) =>
@@ -182,11 +184,13 @@ public class DecredPlugin : BaseBTCPayServerPlugin
         services.AddHttpClient(DecredRateProvider.HttpClientName)
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
             {
-                AutomaticDecompression = DecompressionMethods.All
+                AutomaticDecompression = DecompressionMethods.All,
+                AllowAutoRedirect = false
             })
             .ConfigureHttpClient(client =>
             {
-                // Keep rate fetches bounded so a stalled upstream falls over quickly.
+                // Defense-in-depth upper bound; DecredRateProvider enforces a
+                // tighter per-source timeout across both headers and body reads.
                 client.Timeout = TimeSpan.FromSeconds(10);
                 var version = typeof(DecredPlugin).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
                 client.DefaultRequestHeaders.UserAgent.Add(
@@ -194,19 +198,5 @@ public class DecredPlugin : BaseBTCPayServerPlugin
             });
 
         services.AddRateProvider<DecredRateProvider>();
-    }
-
-    static X509Certificate2? LoadRpcCertificate(string? certPath)
-    {
-        if (string.IsNullOrWhiteSpace(certPath))
-            return null;
-
-        if (!File.Exists(certPath))
-            throw new InvalidOperationException(
-                $"BTCPAY_DCR_RPC_CERT points to '{certPath}' but the file does not exist.");
-
-        // Fail closed: if the operator asked for pinning and the cert cannot be
-        // loaded, refuse to start rather than silently accepting any certificate.
-        return X509Certificate2.CreateFromPem(File.ReadAllText(certPath));
     }
 }

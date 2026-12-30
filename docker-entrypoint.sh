@@ -44,13 +44,18 @@ if [ -n "${BTCPAY_DCR_WALLET_PASSPHRASE:-}" ] || \
     runtime_conf="${DCRWALLET_RUNTIME_CONF:-/tmp/dcrwallet-runtime.conf}"
 
     # If opt-in cert sharing points rpccert to a separate cert-only volume and
-    # the wallet already has an rpc.cert in its data directory, copy only the
-    # public certificate (never rpc.key or wallet.db) so the existing keypair stays valid.
+    # the wallet already has an rpc.cert in its data directory, atomically copy
+    # only the public certificate (never rpc.key or wallet.db) without following
+    # symlinks so concurrent readers never observe a truncated PEM file.
     if [ -n "${DCRWALLET_RPC_CERT:-}" ] && \
        [ ! -e "$DCRWALLET_RPC_CERT" ] && \
+       [ ! -L "$DCRWALLET_RPC_CERT" ] && \
        [ -f "${wallet_home}/rpc.cert" ]; then
-        cp "${wallet_home}/rpc.cert" "$DCRWALLET_RPC_CERT"
-        chmod 0644 "$DCRWALLET_RPC_CERT"
+        cert_tmp="${DCRWALLET_RPC_CERT}.tmp.$$"
+        rm -f -- "$cert_tmp"
+        (set -C; cat "${wallet_home}/rpc.cert" > "$cert_tmp")
+        chmod 0644 "$cert_tmp"
+        mv -f -- "$cert_tmp" "$DCRWALLET_RPC_CERT"
     fi
 
     old_umask="$(umask)"

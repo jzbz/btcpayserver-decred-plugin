@@ -25,6 +25,7 @@
 
 <form id="DecredWalletSendForm" method="post" asp-antiforgery="true">
     <input type="hidden" asp-for="SubmissionToken" />
+    <input type="hidden" asp-for="ExpectedAccountName" />
     <div class="sticky-header align-items-start">
         <div class="d-flex flex-column gap-1 flex-grow-1">
             <div class="d-flex align-items-center gap-2">
@@ -96,7 +97,7 @@
                     <label asp-for="Amount" class="form-label">Amount (@Model.CryptoCode)</label>
                     <div class="input-group">
                         <input asp-for="Amount" type="number" class="form-control decred-tabular"
-                               step="any" min="0.00000001" placeholder="0.00" />
+                               step="0.00000001" min="0.00000001" placeholder="0.00" />
                         <button type="button" id="DecredUseMaxBtn" class="btn btn-secondary"
                                 data-max-amount="@maxAmount"
                                 disabled="@(Model.SpendableBalance <= 0)">Max</button>

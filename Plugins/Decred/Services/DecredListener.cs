@@ -55,11 +55,31 @@ public class DecredListener(
                 // Events are handled one at a time, so re-checks requested while
                 // a scan is running queue up behind it. A scan that started after
                 // a request was made already covers it; running the backlog one
-                // by one would only fall further behind.
-                if (poll.RequestedAt > _lastScanStarted)
+                // by one would only fall further behind. Re-check availability so
+                // a queued event never scans an unsynced wallet and evicts payments.
+                if (poll.RequestedAt > _lastScanStarted && rpcProvider.IsAvailable(poll.CryptoCode))
                     await UpdateAnyPendingPayments(poll.CryptoCode, cancellationToken);
                 break;
         }
+    }
+
+    internal static string[] GetInvoiceAddresses(InvoiceEntity invoice, PaymentMethodId pmi)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (invoice.Addresses != null)
+        {
+            foreach (var (entryPmi, address) in invoice.Addresses)
+            {
+                if (entryPmi == pmi && !string.IsNullOrEmpty(address))
+                    set.Add(address);
+            }
+        }
+
+        var destination = invoice.GetPaymentPrompt(pmi)?.Destination;
+        if (!string.IsNullOrEmpty(destination))
+            set.Add(destination);
+
+        return set.ToArray();
     }
 
     async Task UpdateAnyPendingPayments(string cryptoCode, CancellationToken cancellationToken)
@@ -72,8 +92,8 @@ public class DecredListener(
         var pmi = PaymentTypes.CHAIN.GetPaymentMethodId(cryptoCode);
         var invoices = await invoiceRepository.GetMonitoredInvoices(pmi, cancellationToken);
         var monitored = invoices
-            .Select(invoice => (Invoice: invoice, Address: invoice.GetPaymentPrompt(pmi)?.Destination))
-            .Where(m => m.Address != null)
+            .Select(invoice => (Invoice: invoice, Addresses: GetInvoiceAddresses(invoice, pmi)))
+            .Where(m => m.Addresses.Length > 0)
             .ToList();
         if (monitored.Count == 0) return;
 
@@ -81,8 +101,12 @@ public class DecredListener(
         bool isComplete;
         try
         {
-            (received, isComplete) = await GetReceivedByAddress(walletClient,
-                monitored.Select(m => m.Address!).Distinct().ToArray(), cancellationToken);
+            var allAddresses = monitored
+                .SelectMany(m => m.Addresses)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            (received, isComplete) = await GetReceivedByAddress(
+                walletClient, allAddresses, cancellationToken, logger);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -93,46 +117,72 @@ public class DecredListener(
 
         var pendingUpdates = new List<(string InvoiceId, PaymentEntity Payment)>();
 
-        foreach (var (invoice, address) in monitored)
+        foreach (var (invoice, addresses) in monitored)
         {
             try
             {
-                var groups = received[address!]
-                    .Where(t => !string.IsNullOrEmpty(t.TxId))
-                    .GroupBy(t => t.TxId!)
-                    .ToList();
+                List<ListTransactionsEntry>? entries = null;
+                foreach (var address in addresses)
+                {
+                    foreach (var tx in received[address])
+                    {
+                        if (!string.IsNullOrEmpty(tx.TxId) && tx.Amount > 0m)
+                            (entries ??= []).Add(tx);
+                    }
+                }
+
+                // Fast path: nothing received and reply wasn't complete enough for eviction checks.
+                if (entries == null && !isComplete)
+                    continue;
+
+                var existingByKey = IndexPaymentsByKey(invoice, pmi);
+                if (entries == null)
+                {
+                    if (existingByKey.Count > 0)
+                    {
+                        var evictedOnly = FindEvictedPaymentsFromIndex(existingByKey, new HashSet<string>(StringComparer.Ordinal));
+                        foreach (var payment in evictedOnly)
+                            pendingUpdates.Add((invoice.Id, payment));
+                    }
+                    continue;
+                }
 
                 var prompt = invoice.GetPaymentPrompt(pmi);
-                var existingByTxId = groups.Count > 0 || isComplete
-                    ? IndexPaymentsByTxId(invoice, pmi)
-                    : null;
+                var promptDetails = prompt?.Details != null && handlers.TryGetValue(pmi, out var h)
+                    ? h.ParsePaymentPromptDetails(prompt.Details) as DecredPaymentPromptDetails
+                    : prompt?.Details?.ToObject<DecredPaymentPromptDetails>();
                 var requiredConfirmations = prompt != null
-                    ? DecredPaymentPromptDetails.RequiredConfirmations(
-                        prompt.Details?.ToObject<DecredPaymentPromptDetails>(),
-                        invoice.SpeedPolicy)
-                    : 1;
+                    ? DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, invoice.SpeedPolicy)
+                    : 2;
 
-                var seenTxIds = new HashSet<string>();
+                var groups = entries
+                    .GroupBy(t => (TxId: t.TxId!, Address: t.Address!))
+                    .ToList();
+
+                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
                 // One entry per output: sum outputs of the same transaction paying
-                // this address so the payment is not undercounted.
+                // each invoice address so multi-output payments are not undercounted.
                 foreach (var group in groups)
                 {
-                    seenTxIds.Add(group.Key);
+                    var key = MakePaymentKey(group.Key.TxId, group.Key.Address);
+                    seenKeys.Add(key);
                     var first = group.First();
-                    if (prompt != null)
+                    var totalAmount = group.Sum(t => t.Amount);
+                    if (prompt != null && totalAmount > 0m)
                     {
                         await HandlePaymentDataCore(cryptoCode, pmi, invoice, prompt,
-                            requiredConfirmations, existingByTxId!, pendingUpdates,
-                            group.Key, group.Sum(t => t.Amount), first.Confirmations, first.Time);
+                            requiredConfirmations, existingByKey, pendingUpdates,
+                            group.Key.TxId, totalAmount, first.Confirmations, first.Time,
+                            group.Key.Address);
                     }
                 }
 
                 // When listaddresstransactions returned the complete set of wallet
-                // transactions for this address, any previously accounted payment
-                // absent from the reply was evicted or double-spent.
-                if (isComplete && existingByTxId != null)
+                // transactions for all monitored addresses, any previously accounted
+                // payment absent from the reply was evicted or double-spent.
+                if (isComplete && existingByKey.Count > 0)
                 {
-                    var evicted = FindEvictedPaymentsFromIndex(existingByTxId, seenTxIds);
+                    var evicted = FindEvictedPaymentsFromIndex(existingByKey, seenKeys);
                     foreach (var payment in evicted)
                         pendingUpdates.Add((invoice.Id, payment));
                 }
@@ -204,86 +254,144 @@ public class DecredListener(
 
     // Fetches what the wallet received on the given addresses, keyed by address.
     // dcrwallet walks its whole transaction history for each
-    // listaddresstransactions call, so all addresses go in one request rather
-    // than one request per invoice. Returns isComplete=true only when every
-    // address-scoped chunk returned a non-null reply, and false if any chunk
-    // returned null or fell back to the truncated listtransactions window.
+    // listaddresstransactions call, so all addresses go in batches rather
+    // than one request per invoice. Oversized chunks are bisected automatically,
+    // and isolated chunk failures mark isComplete=false without aborting other
+    // chunks. Returns isComplete=true only when every chunk succeeded with a
+    // non-null reply.
     internal static async Task<(ILookup<string, ListTransactionsEntry> Received, bool IsComplete)> GetReceivedByAddress(
-        JsonRpcClient walletClient, string[] addresses, CancellationToken cancellationToken)
+        JsonRpcClient walletClient, string[] addresses, CancellationToken cancellationToken,
+        ILogger? logger = null)
     {
         var received = new List<ListTransactionsEntry>();
         try
         {
             var isComplete = true;
+            var succeededChunks = 0;
+            Exception? lastError = null;
+
             foreach (var chunk in addresses.Chunk(AddressesPerRequest))
             {
-                var txs = await walletClient.ListAddressTransactionsAsync(chunk, cancellationToken);
-                if (txs == null)
-                {
+                var (chunkComplete, chunkSucceeded, chunkError) = await FetchChunkWithBisectionAsync(
+                    walletClient, chunk, received, cancellationToken, logger);
+                if (!chunkComplete)
                     isComplete = false;
-                    continue;
-                }
-
-                // The reply lists every output of each matching transaction, so
-                // a transaction paying addresses in two chunks comes back in
-                // both. Keeping only this chunk's addresses counts it once.
-                var wanted = chunk.ToHashSet();
-                received.AddRange(txs.Where(t =>
-                    t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
+                succeededChunks += chunkSucceeded;
+                if (chunkError != null)
+                    lastError = chunkError;
             }
+
+            if (succeededChunks == 0 && lastError != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(lastError).Throw();
+
             return (received.ToLookup(t => t.Address!), isComplete);
         }
-        catch (JsonRpcException ex) when (ex.Code == -32601)
+        catch (JsonRpcException ex) when (ex.IsRpcError && ex.Code == -32601)
         {
             // Wallet does not support listaddresstransactions; fall back to its most
             // recent transactions, fetched once for all addresses.
             received.Clear();
-            var wanted = addresses.ToHashSet();
+            var wanted = addresses.ToHashSet(StringComparer.Ordinal);
             var txs = await walletClient.ListTransactionsAsync("*", 1000, 0, cancellationToken);
             if (txs != null)
+            {
                 received.AddRange(txs.Where(t =>
-                    t.Category == "receive" && t.Address != null && wanted.Contains(t.Address)));
+                    t.Category == "receive" && t.Amount > 0m &&
+                    t.Address != null && wanted.Contains(t.Address)));
+            }
             return (received.ToLookup(t => t.Address!), false);
         }
     }
 
-    internal static Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> IndexPaymentsByTxId(
+    static async Task<(bool IsComplete, int SucceededChunks, Exception? LastError)> FetchChunkWithBisectionAsync(
+        JsonRpcClient walletClient, string[] chunk, List<ListTransactionsEntry> received,
+        CancellationToken cancellationToken, ILogger? logger)
+    {
+        try
+        {
+            var txs = await walletClient.ListAddressTransactionsAsync(chunk, cancellationToken);
+            if (txs == null)
+                return (false, 1, null);
+
+            // The reply lists every output of each matching transaction, so
+            // a transaction paying addresses in two chunks comes back in
+            // both. Keeping only this chunk's addresses counts it once.
+            var wanted = chunk.ToHashSet(StringComparer.Ordinal);
+            received.AddRange(txs.Where(t =>
+                t.Category == "receive" && t.Amount > 0m &&
+                t.Address != null && wanted.Contains(t.Address)));
+            return (true, 1, null);
+        }
+        catch (JsonRpcException ex) when (ex.IsRpcError && ex.Code == -32601)
+        {
+            throw;
+        }
+        catch (JsonRpcException ex) when (ex.IsResponseTooLarge && chunk.Length > 1)
+        {
+            var mid = chunk.Length / 2;
+            var left = await FetchChunkWithBisectionAsync(
+                walletClient, chunk[..mid], received, cancellationToken, logger);
+            var right = await FetchChunkWithBisectionAsync(
+                walletClient, chunk[mid..], received, cancellationToken, logger);
+            return (
+                left.IsComplete && right.IsComplete,
+                left.SucceededChunks + right.SucceededChunks,
+                right.LastError ?? left.LastError);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning(ex,
+                "Failed to fetch listaddresstransactions for chunk of {Count} address(es); continuing remaining chunks",
+                chunk.Length);
+            return (false, 0, ex);
+        }
+    }
+
+    internal static string MakePaymentKey(string txId, string? address) =>
+        string.IsNullOrEmpty(address) ? txId : $"{txId}#{address}";
+
+    internal static Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> IndexPaymentsByKey(
         InvoiceEntity invoice, PaymentMethodId pmi)
     {
-        var map = new Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)>();
+        var map = new Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)>(StringComparer.Ordinal);
         foreach (var payment in invoice.GetPayments(false))
         {
             if (payment.PaymentMethodId != pmi)
                 continue;
             var data = payment.Details?.ToObject<DecredLikePaymentData>();
-            if (!string.IsNullOrEmpty(data?.TransactionId))
-                map.TryAdd(data.TransactionId, (payment, data));
+            if (string.IsNullOrEmpty(data?.TransactionId))
+                continue;
+
+            var address = !string.IsNullOrEmpty(data.Address) ? data.Address : payment.Destination;
+            var key = MakePaymentKey(data.TransactionId, address);
+            map.TryAdd(key, (payment, data));
         }
         return map;
     }
 
-    static List<PaymentEntity> FindEvictedPaymentsFromIndex(
+    internal static List<PaymentEntity> FindEvictedPaymentsFromIndex(
         Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> indexed,
-        ISet<string> seenTxIds)
+        ISet<string> seenKeys)
     {
         var evicted = new List<PaymentEntity>();
-        foreach (var (txId, entry) in indexed)
+        foreach (var (key, entry) in indexed)
         {
             if (!entry.Entity.Accounted)
                 continue;
-            if (!seenTxIds.Contains(txId))
+            if (!seenKeys.Contains(key))
             {
                 entry.Entity.Status = PaymentStatus.Unaccounted;
+                var updatedData = new DecredLikePaymentData
+                {
+                    TransactionId = entry.Data.TransactionId,
+                    ConfirmationCount = -1,
+                    Address = entry.Data.Address
+                };
+                entry.Entity.Details = JToken.FromObject(updatedData);
                 evicted.Add(entry.Entity);
             }
         }
         return evicted;
-    }
-
-    internal static List<PaymentEntity> FindEvictedPayments(
-        InvoiceEntity invoice, PaymentMethodId pmi, ISet<string> seenTxIds)
-    {
-        return FindEvictedPaymentsFromIndex(IndexPaymentsByTxId(invoice, pmi), seenTxIds);
     }
 
     internal static long CapTrackedConfirmations(long confirmations, int requiredConfirmations) =>
@@ -293,24 +401,28 @@ public class DecredListener(
 
     internal async Task HandlePaymentDataCore(string cryptoCode, PaymentMethodId pmi, InvoiceEntity invoice,
         PaymentPrompt prompt, int requiredConfirmations,
-        Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> existingByTxId,
+        Dictionary<string, (PaymentEntity Entity, DecredLikePaymentData Data)> existingByKey,
         List<(string InvoiceId, PaymentEntity Payment)> pendingUpdates,
-        string txId, decimal amount, long confirmations, long time)
+        string txId, decimal amount, long confirmations, long time,
+        string? receivingAddress = null)
     {
-        if (!handlers.TryGetValue(pmi, out var handler))
+        if (amount <= 0m || !handlers.TryGetValue(pmi, out var handler))
             return;
 
+        var address = !string.IsNullOrEmpty(receivingAddress) ? receivingAddress : prompt.Destination;
+        var key = MakePaymentKey(txId, address);
         var trackedConfirmations = CapTrackedConfirmations(confirmations, requiredConfirmations);
         var paymentData = new DecredLikePaymentData
         {
             TransactionId = txId,
             ConfirmationCount = trackedConfirmations,
-            Address = prompt.Destination
+            Address = address
         };
 
         var status = GetPaymentStatusForRequiredConfirmations(confirmations, requiredConfirmations);
 
-        if (existingByTxId.TryGetValue(txId, out var existingEntry))
+        if (existingByKey.TryGetValue(key, out var existingEntry) ||
+            existingByKey.TryGetValue(txId, out existingEntry))
         {
             var existing = existingEntry.Entity;
             var existingData = existingEntry.Data;
@@ -322,7 +434,7 @@ public class DecredListener(
                 existing.UpdateAmounts();
                 existing.Status = status;
                 existing.Details = JToken.FromObject(paymentData);
-                existingByTxId[txId] = (existing, paymentData);
+                existingByKey[key] = (existing, paymentData);
                 pendingUpdates.Add((invoice.Id, existing));
             }
             return;
@@ -334,7 +446,7 @@ public class DecredListener(
 
         var newPayment = new PaymentData
         {
-            Id = $"{txId}#{prompt.Destination}",
+            Id = $"{txId}#{address}",
             Created = time > 0 ? DateTimeOffset.FromUnixTimeSeconds(time) : DateTimeOffset.UtcNow,
             Status = status,
             Amount = amount,
@@ -345,7 +457,7 @@ public class DecredListener(
         var payment = await paymentService.AddPayment(newPayment);
         if (payment != null)
         {
-            existingByTxId[txId] = (payment, paymentData);
+            existingByKey[key] = (payment, paymentData);
             // Notify BTCPayServer that a payment was received so it updates the invoice status
             var updatedInvoice = payment.InvoiceEntity ?? await invoiceRepository.GetInvoice(invoice.Id);
             EventAggregator.Publish(new InvoiceEvent(updatedInvoice, InvoiceEvent.ReceivedPayment)
@@ -358,16 +470,7 @@ public class DecredListener(
         }
     }
 
-    internal static PaymentStatus GetPaymentStatus(long confirmations, PaymentPrompt prompt, InvoiceEntity invoice)
-    {
-        var promptDetails = prompt.Details?.ToObject<DecredPaymentPromptDetails>();
-        var requiredConfirmations =
-            DecredPaymentPromptDetails.RequiredConfirmations(promptDetails, invoice.SpeedPolicy);
-
-        return GetPaymentStatusForRequiredConfirmations(confirmations, requiredConfirmations);
-    }
-
-    static PaymentStatus GetPaymentStatusForRequiredConfirmations(long confirmations, int requiredConfirmations)
+    internal static PaymentStatus GetPaymentStatusForRequiredConfirmations(long confirmations, int requiredConfirmations)
     {
         if (confirmations < 0)
             return PaymentStatus.Unaccounted;

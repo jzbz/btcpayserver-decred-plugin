@@ -10,16 +10,10 @@ public static class StoreWalletsNavTests
 {
     static string FindViewPath()
     {
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null)
-        {
-            var candidate = Path.Combine(dir.FullName, "Plugins", "Decred", "Views", "Shared", "Decred",
-                "StoreWalletsNavDecredExtension.cshtml");
-            if (File.Exists(candidate))
-                return candidate;
-            dir = dir.Parent;
-        }
-        throw new InvalidOperationException("Could not locate StoreWalletsNavDecredExtension.cshtml");
+        var root = TestPaths.FindRepoRoot("Plugins", "Decred", "Views", "Shared", "Decred",
+            "StoreWalletsNavDecredExtension.cshtml");
+        return Path.Combine(root, "Plugins", "Decred", "Views", "Shared", "Decred",
+            "StoreWalletsNavDecredExtension.cshtml");
     }
 
     [UnitTest]
@@ -40,8 +34,10 @@ public static class StoreWalletsNavTests
         var httpGet = action.GetCustomAttribute<HttpGetAttribute>();
         Assert.NotNull(httpGet);
 
-        // Verify sidebar nav checks configuration, active state, status dot, and admin Send sub-item.
+        // Verify sidebar nav checks configuration, active state, status dot, permission, and admin Send sub-item.
         Assert.Contains("DecredLikeConfigurationItems.ContainsKey(\"DCR\")", viewContent);
+        Assert.Contains("GetPaymentMethodConfig(pmi, onlyEnabled: true) != null", viewContent);
+        Assert.Contains("permission=\"@Policies.CanModifyStoreSettings\"", viewContent);
         Assert.Contains("btcpay-status--", viewContent);
         Assert.Contains("isSettingsActive ? \"active\" : \"\"", viewContent);
         Assert.Contains("isSendActive ? \"active\" : \"\"", viewContent);
@@ -76,16 +72,20 @@ public static class StoreWalletsNavTests
         Assert.Contains("btcpay-toggle", settings);
         Assert.Contains("vc:qr-code", settings);
         Assert.Contains("ToBrowserDate()", settings);
+        Assert.Contains("float.IsFinite", settings);
 
         var send = File.ReadAllText(Path.Combine(viewsDir, "WalletSend.cshtml"));
         Assert.Contains("<partial name=\"_StatusMessage\" />", send);
         Assert.Contains("sticky-header", send);
         Assert.Contains("settings-section", send);
         Assert.Contains("DecredUseMaxBtn", send);
+        Assert.Contains("asp-for=\"ExpectedAccountName\"", send);
+        Assert.Contains("step=\"0.00000001\"", send);
 
         var sync = File.ReadAllText(Path.Combine(viewsDir, "DecredSyncSummary.cshtml"));
         Assert.Contains("btcpay-status--", sync);
         Assert.Contains("progress-bar", sync);
+        Assert.Contains("float.IsFinite", sync);
 
         var svg = File.ReadAllText(Path.Combine(pluginDir, "decred.svg"));
         Assert.Contains("<circle ", svg);

@@ -56,18 +56,28 @@ public sealed class DecredAccountAssignmentBackfillService(
 
             foreach (var handler in decredHandlers)
             {
-                var config = store.GetPaymentMethodConfig<DecredPaymentPromptDetails>(
-                    handler.PaymentMethodId, handlers);
-                if (config == null)
-                    continue;
+                try
+                {
+                    var config = store.GetPaymentMethodConfig<DecredPaymentPromptDetails>(
+                        handler.PaymentMethodId, handlers);
+                    if (config == null)
+                        continue;
 
-                var existing = await accountStore.GetAssignedAccountAsync(store.Id, handler.CryptoCode);
-                if (existing != null)
-                    continue;
+                    var existing = await accountStore.GetAssignedAccountAsync(store.Id, handler.CryptoCode);
+                    if (existing != null)
+                        continue;
 
-                var account = DecredPaymentPromptDetails.NormalizeAccountName(config.AccountName);
-                await accountStore.SetAssignedAccountAsync(store.Id, handler.CryptoCode, account);
-                backfilled++;
+                    var account = DecredPaymentPromptDetails.NormalizeAccountName(config.AccountName);
+                    await accountStore.SetAssignedAccountAsync(store.Id, handler.CryptoCode, account);
+                    backfilled++;
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // Continue remaining stores instead of aborting the whole backfill on one failure.
+                    logger?.LogWarning(ex,
+                        "Failed to backfill legacy {CryptoCode} account assignment for store {StoreId}",
+                        handler.CryptoCode, store.Id);
+                }
             }
         }
 

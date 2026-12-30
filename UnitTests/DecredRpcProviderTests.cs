@@ -36,7 +36,8 @@ public static class DecredRpcProviderTests
     [UnitTest]
     public static async Task UpdateSummary_PublishesImmutableSnapshotAtomicallyAfterBothRpcs()
     {
-        int poll = 0;
+        int infoCalls = 0;
+        int syncCalls = 0;
         var syncGate = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var syncStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -46,14 +47,15 @@ public static class DecredRpcProviderTests
             var method = (string)JObject.Parse(body)["method"];
             if (method == "getinfo")
             {
-                poll++;
-                var blocks = poll == 1 ? 100 : 200;
+                var call = System.Threading.Interlocked.Increment(ref infoCalls);
+                var blocks = call == 1 ? 100 : 200;
                 return StubHttpMessageHandler.JsonResponse(
                     $$"""{"result":{"version":1,"blocks":{{blocks}},"balance":0,"txfee":0},"error":null}""");
             }
             if (method == "syncstatus")
             {
-                if (poll == 1)
+                var call = System.Threading.Interlocked.Increment(ref syncCalls);
+                if (call == 1)
                     return StubHttpMessageHandler.JsonResponse(
                         """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
 
@@ -212,5 +214,43 @@ public static class DecredRpcProviderTests
         var pinnedLogger = new RecordingLogger<DecredRpcProvider>();
         _ = new DecredRpcProvider(pinnedConfig, new FixedHttpClientFactory(new HttpClient()), pinnedLogger);
         Assert.Equal(0, pinnedLogger.Entries.Count);
+
+        // Embedded userinfo credentials in WalletRpcUri must never be logged.
+        var credConfig = new DecredLikeConfiguration();
+        credConfig.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://rpcuser:super-secret-pass@dcrwallet:9110")
+        };
+        var credLogger = new RecordingLogger<DecredRpcProvider>();
+        _ = new DecredRpcProvider(credConfig, new FixedHttpClientFactory(new HttpClient()), credLogger);
+        Assert.Equal(1, credLogger.Entries.Count);
+        Assert.False(credLogger.Entries[0].Message.Contains("super-secret-pass", StringComparison.Ordinal),
+            "WalletRpcUri userinfo must be stripped before logging");
+        Assert.Contains("https://dcrwallet:9110", credLogger.Entries[0].Message);
+    }
+
+    [UnitTest]
+    public static async Task UpdateSummary_ShutdownCancellation_PropagatesWithoutOverwritingSummary()
+    {
+        using var cts = new System.Threading.CancellationTokenSource();
+        var logger = new RecordingLogger<DecredRpcProvider>();
+        var handler = new StubHttpMessageHandler((_, ct) =>
+        {
+            cts.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(StubHttpMessageHandler.JsonResponse("""{"result":null,"error":null}"""));
+        });
+
+        var config = new DecredLikeConfiguration();
+        config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://127.0.0.1:9110")
+        };
+        var provider = new DecredRpcProvider(config, new FixedHttpClientFactory(new HttpClient(handler)), logger);
+        logger.Entries.Clear();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => provider.UpdateSummary("DCR", cts.Token));
+        Assert.Equal(0, logger.Entries.Count, "Shutdown cancellation must not log spurious wallet failure warnings");
+        Assert.Null(provider.GetSummary("DCR"));
     }
 }

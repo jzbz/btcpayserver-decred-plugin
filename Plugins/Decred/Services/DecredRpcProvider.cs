@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Plugins.Decred.Configuration;
 using BTCPayServer.Plugins.Decred.RPC;
+using BTCPayServer.Plugins.Decred.RPC.Models;
 using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.Decred.Services;
@@ -29,18 +30,25 @@ public class DecredRpcProvider
 
         foreach (var (cryptoCode, item) in configuration.DecredLikeConfigurationItems)
         {
-            var endpoint = item.WalletRpcUri.GetLeftPart(UriPartial.Authority);
+            // SchemeAndServer omits any embedded userinfo credentials.
+            var endpoint = item.WalletRpcUri.GetComponents(UriComponents.SchemeAndServer, UriFormat.Unescaped);
             if (!string.Equals(item.WalletRpcUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogWarning(
                     "{CryptoCode} wallet RPC URI {Endpoint} uses cleartext {Scheme}://; configure https:// with BTCPAY_{CryptoCode}_RPC_CERT.",
                     cryptoCode, endpoint, item.WalletRpcUri.Scheme, cryptoCode);
             }
-            else if (item.RpcCertificate == null)
+            else if (!item.HasCertificatePinning)
             {
                 _logger.LogWarning(
                     "{CryptoCode} wallet RPC TLS certificate pinning (BTCPAY_{CryptoCode}_RPC_CERT) is not configured; accepting any TLS certificate for {Endpoint}.",
                     cryptoCode, cryptoCode, endpoint);
+            }
+            else if (item.RpcCertificate == null && !string.IsNullOrWhiteSpace(item.RpcCertificatePath))
+            {
+                _logger.LogWarning(
+                    "{CryptoCode} wallet RPC TLS certificate file '{CertPath}' does not exist yet; connections to {Endpoint} will fail closed until it is created.",
+                    cryptoCode, item.RpcCertificatePath, endpoint);
             }
 
             var walletHttpClient = httpClientFactory.CreateClient($"{cryptoCode}client");
@@ -82,23 +90,26 @@ public class DecredRpcProvider
                 return;
             }
 
-            var walletInfo = await walletClient.GetInfoAsync(cancellationToken)
+            var infoTask = walletClient.GetInfoAsync(cancellationToken);
+            var syncTask = FetchSyncStatusAsync(walletClient, cancellationToken);
+            await Task.WhenAll(infoTask, syncTask);
+
+            var walletInfo = await infoTask
                 ?? throw new InvalidOperationException("Wallet getinfo returned null.");
+            var (hasSyncStatus, syncStatus) = await syncTask;
 
             bool synced;
             float? headersFetchProgress = null;
-            try
+            if (hasSyncStatus)
             {
-                // dcrwallet reports its own sync state; trust it rather than
-                // inferring from the block height.
-                var syncStatus = await walletClient.SyncStatusAsync(cancellationToken)
-                    ?? throw new InvalidOperationException("Wallet syncstatus returned null.");
+                if (syncStatus == null)
+                    throw new InvalidOperationException("Wallet syncstatus returned null.");
                 synced = syncStatus.Synced;
                 headersFetchProgress = syncStatus.HeadersFetchProgress;
             }
-            catch (JsonRpcException ex) when (ex.Code == -32601)
+            else
             {
-                // Wallet does not support syncstatus; fall back to the crude check.
+                // Wallet does not support syncstatus (-32601); fall back to Blocks > 0.
                 synced = walletInfo.Blocks > 0;
             }
 
@@ -111,7 +122,7 @@ public class DecredRpcProvider
                 UpdatedAt = DateTimeOffset.UtcNow
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             updated = new DecredLikeSummary
             {
@@ -129,6 +140,20 @@ public class DecredRpcProvider
         {
             _logger.LogInformation("{CryptoCode} wallet availability changed to {Available}",
                 cryptoCode, updated.WalletAvailable);
+        }
+    }
+
+    static async Task<(bool Supported, SyncStatusResponse? Status)> FetchSyncStatusAsync(
+        JsonRpcClient walletClient, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var status = await walletClient.SyncStatusAsync(cancellationToken);
+            return (true, status);
+        }
+        catch (JsonRpcException ex) when (ex.IsRpcError && ex.Code == -32601)
+        {
+            return (false, null);
         }
     }
 }

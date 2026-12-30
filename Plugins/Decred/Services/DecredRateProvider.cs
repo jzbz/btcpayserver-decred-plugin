@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -21,6 +22,11 @@ public sealed class DecredRateProvider : IRateProvider
     public const string HttpClientName = "DCRrates";
     internal const int DefaultMaxResponseBytes = 1024 * 1024;
 
+    // 5 sources * 3.5s = 17.5s worst-case total, fitting within BTCPay's
+    // 20-second RatesHostedService refresh budget while bounding both header
+    // and response-body reads.
+    internal static readonly TimeSpan DefaultPerSourceTimeout = TimeSpan.FromSeconds(3.5);
+
     public const string KrakenTickerUrl = "https://api.kraken.com/0/public/Ticker?pair=DCRUSD,XXBTZUSD";
     public const string CoinGeckoPriceUrl = "https://api.coingecko.com/api/v3/simple/price?ids=decred&vs_currencies=usd,btc";
     public const string CoinPaprikaTickerUrl = "https://api.coinpaprika.com/v1/tickers/dcr-decred?quotes=USD,BTC";
@@ -35,21 +41,28 @@ public sealed class DecredRateProvider : IRateProvider
     readonly IHttpClientFactory _httpClientFactory;
     readonly ILogger<DecredRateProvider> _logger;
     readonly int _maxResponseBytes;
+    readonly TimeSpan _perSourceTimeout;
 
     public DecredRateProvider(IHttpClientFactory httpClientFactory, ILogger<DecredRateProvider>? logger = null)
-        : this(httpClientFactory, logger, DefaultMaxResponseBytes)
+        : this(httpClientFactory, logger, DefaultMaxResponseBytes, DefaultPerSourceTimeout)
     {
     }
 
     internal DecredRateProvider(
         IHttpClientFactory httpClientFactory,
         ILogger<DecredRateProvider>? logger,
-        int maxResponseBytes)
+        int maxResponseBytes,
+        TimeSpan? perSourceTimeout = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
+        var resolvedTimeout = perSourceTimeout ?? DefaultPerSourceTimeout;
+        if (resolvedTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(perSourceTimeout));
+
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _logger = logger ?? NullLogger<DecredRateProvider>.Instance;
         _maxResponseBytes = maxResponseBytes;
+        _perSourceTimeout = resolvedTimeout;
     }
 
     public RateSourceInfo RateSourceInfo => new(
@@ -62,24 +75,41 @@ public sealed class DecredRateProvider : IRateProvider
         cancellationToken.ThrowIfCancellationRequested();
         var client = _httpClientFactory.CreateClient(HttpClientName);
 
-        (string Name, Func<HttpClient, CancellationToken, Task<PairRate[]>> Fetch)[] sources =
+        (string Name, bool IsUsdtProxy, Func<HttpClient, CancellationToken, Task<PairRate[]>> Fetch)[] sources =
         [
-            ("Kraken", FetchKrakenAsync),
-            ("CoinGecko", FetchCoinGeckoAsync),
-            ("CoinPaprika", FetchCoinPaprikaAsync),
-            ("KuCoin", FetchKuCoinAsync),
-            ("Gate.io", FetchGateIoAsync)
+            ("Kraken", false, FetchKrakenAsync),
+            ("CoinGecko", false, FetchCoinGeckoAsync),
+            ("CoinPaprika", false, FetchCoinPaprikaAsync),
+            ("KuCoin", true, FetchKuCoinAsync),
+            ("Gate.io", true, FetchGateIoAsync)
         ];
 
         List<string>? errors = null;
-        foreach (var (name, fetch) in sources)
+        for (var i = 0; i < sources.Length; i++)
         {
+            var (name, isUsdtProxy, fetch) = sources[i];
             cancellationToken.ThrowIfCancellationRequested();
+            using var sourceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            sourceCts.CancelAfter(_perSourceTimeout);
             try
             {
-                var rates = await fetch(client, cancellationToken);
+                var rates = await fetch(client, sourceCts.Token);
                 if (rates.Length > 0)
+                {
+                    if (isUsdtProxy)
+                    {
+                        _logger.LogWarning(
+                            "Fetched DCR rates from USDT-proxy fallback source {RateSource} after primary USD sources failed",
+                            name);
+                    }
+                    else if (i > 0)
+                    {
+                        _logger.LogInformation(
+                            "Fetched DCR rates from fallback source {RateSource} after primary source failed",
+                            name);
+                    }
                     return rates;
+                }
 
                 (errors ??= []).Add($"{name}: returned no rates");
                 _logger.LogWarning("Rate source {RateSource} returned no DCR rates", name);
@@ -87,6 +117,12 @@ public sealed class DecredRateProvider : IRateProvider
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException ex) when (sourceCts.IsCancellationRequested)
+            {
+                (errors ??= []).Add($"{name}: timed out after {_perSourceTimeout.TotalSeconds:0.#}s");
+                _logger.LogWarning(ex, "Timed out fetching DCR rates from {RateSource} after {TimeoutSeconds}s",
+                    name, _perSourceTimeout.TotalSeconds);
             }
             catch (Exception ex)
             {
@@ -188,9 +224,10 @@ public sealed class DecredRateProvider : IRateProvider
     // proxy for DCR_USD while DCR_BTC cancels USDT out cleanly.
     async Task<PairRate[]> FetchKuCoinAsync(HttpClient client, CancellationToken cancellationToken)
     {
-        var dcrUsdt = await FetchKuCoinTickerAsync(client, KuCoinDcrUsdtUrl, "KuCoin DCR-USDT", cancellationToken);
-        var btcUsdt = await FetchKuCoinTickerAsync(client, KuCoinBtcUsdtUrl, "KuCoin BTC-USDT", cancellationToken);
-        return CreateCrossRatePairRates(dcrUsdt, btcUsdt);
+        var dcrTask = FetchKuCoinTickerAsync(client, KuCoinDcrUsdtUrl, "KuCoin DCR-USDT", cancellationToken);
+        var btcTask = FetchKuCoinTickerAsync(client, KuCoinBtcUsdtUrl, "KuCoin BTC-USDT", cancellationToken);
+        await Task.WhenAll(dcrTask, btcTask);
+        return CreateCrossRatePairRates(await dcrTask, await btcTask);
     }
 
     async Task<BidAsk> FetchKuCoinTickerAsync(
@@ -213,9 +250,10 @@ public sealed class DecredRateProvider : IRateProvider
 
     async Task<PairRate[]> FetchGateIoAsync(HttpClient client, CancellationToken cancellationToken)
     {
-        var dcrUsdt = await FetchGateIoTickerAsync(client, GateIoDcrUsdtUrl, "DCR_USDT", cancellationToken);
-        var btcUsdt = await FetchGateIoTickerAsync(client, GateIoBtcUsdtUrl, "BTC_USDT", cancellationToken);
-        return CreateCrossRatePairRates(dcrUsdt, btcUsdt);
+        var dcrTask = FetchGateIoTickerAsync(client, GateIoDcrUsdtUrl, "DCR_USDT", cancellationToken);
+        var btcTask = FetchGateIoTickerAsync(client, GateIoBtcUsdtUrl, "BTC_USDT", cancellationToken);
+        await Task.WhenAll(dcrTask, btcTask);
+        return CreateCrossRatePairRates(await dcrTask, await btcTask);
     }
 
     async Task<BidAsk> FetchGateIoTickerAsync(
@@ -262,20 +300,27 @@ public sealed class DecredRateProvider : IRateProvider
         // responses nor gzip/brotli decompression bombs can exhaust host memory.
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var buffer = new MemoryStream();
-        var chunk = new byte[8192];
-        long totalRead = 0;
-        while (true)
+        var chunk = ArrayPool<byte>.Shared.Rent(8192);
+        try
         {
-            var read = await stream.ReadAsync(chunk, cancellationToken);
-            if (read == 0)
-                break;
+            long totalRead = 0;
+            while (true)
+            {
+                var read = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), cancellationToken);
+                if (read == 0)
+                    break;
 
-            totalRead += read;
-            if (totalRead > _maxResponseBytes)
-                throw new FormatException(
-                    $"Rate response from {url} exceeded maximum size of {_maxResponseBytes} bytes.");
+                totalRead += read;
+                if (totalRead > _maxResponseBytes)
+                    throw new FormatException(
+                        $"Rate response from {url} exceeded maximum size of {_maxResponseBytes} bytes.");
 
-            buffer.Write(chunk, 0, read);
+                buffer.Write(chunk, 0, read);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
         }
 
         return JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));

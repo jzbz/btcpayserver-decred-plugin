@@ -6,17 +6,7 @@ namespace BTCPayServer.Plugins.Decred.UnitTests;
 
 public static class DockerfileVerificationTests
 {
-    static string FindRepoRoot()
-    {
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "Dockerfile.decred")))
-                return dir.FullName;
-            dir = dir.Parent;
-        }
-        throw new InvalidOperationException("Could not locate repository root containing Dockerfile.decred");
-    }
+    static string FindRepoRoot() => TestPaths.FindRepoRoot("Dockerfile.decred");
 
     static (int ExitCode, string StdOut, string StdErr) Run(string fileName, string args)
     {
@@ -74,5 +64,13 @@ public static class DockerfileVerificationTests
         Assert.Contains("USER decred", runtimeStage);
         Assert.Contains("/home/decred/.dcrwallet", runtimeStage);
         Assert.False(runtimeStage.Contains("/root/.dcrwallet", StringComparison.Ordinal));
+
+        // Both builder and runtime stages must pin base images to immutable @sha256 digests.
+        foreach (var line in dockerfile.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.StartsWith("FROM ", StringComparison.Ordinal))
+                Assert.Contains("@sha256:", trimmed, $"Dockerfile FROM must pin an immutable digest: {trimmed}");
+        }
     }
 }

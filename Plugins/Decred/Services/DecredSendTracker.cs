@@ -9,11 +9,12 @@ public enum DecredSendAcquireResult
 {
     Acquired,
     AccountBusy,
-    DuplicateSubmission
+    DuplicateSubmission,
+    MissingToken
 }
 
 // Prevents concurrent duplicate sends from the same wallet account and rejects
-// replays of an already-submitted WalletSend form token.
+// replays or missing form tokens on WalletSend submissions.
 public sealed class DecredSendTracker
 {
     const int MaxTrackedTokens = 256;
@@ -31,25 +32,21 @@ public sealed class DecredSendTracker
     {
         lease = null;
         var token = string.IsNullOrWhiteSpace(submissionToken) ? null : submissionToken.Trim();
+        if (token == null)
+            return DecredSendAcquireResult.MissingToken;
 
-        if (token != null)
+        lock (_tokenLock)
         {
-            lock (_tokenLock)
-            {
-                if (_consumedTokens.Contains(token) || !_inFlightTokens.Add(token))
-                    return DecredSendAcquireResult.DuplicateSubmission;
-            }
+            if (_consumedTokens.Contains(token) || !_inFlightTokens.Add(token))
+                return DecredSendAcquireResult.DuplicateSubmission;
         }
 
         var accountKey = $"{cryptoCode.ToUpperInvariant()}:{accountName}";
         var semaphore = _accountLocks.GetOrAdd(accountKey, _ => new SemaphoreSlim(1, 1));
         if (!semaphore.Wait(0))
         {
-            if (token != null)
-            {
-                lock (_tokenLock)
-                    _inFlightTokens.Remove(token);
-            }
+            lock (_tokenLock)
+                _inFlightTokens.Remove(token);
             return DecredSendAcquireResult.AccountBusy;
         }
 
@@ -74,17 +71,14 @@ public sealed class DecredSendTracker
         }
     }
 
-    void Release(SemaphoreSlim semaphore, string? token)
+    void Release(SemaphoreSlim semaphore, string token)
     {
-        if (token != null)
-        {
-            lock (_tokenLock)
-                _inFlightTokens.Remove(token);
-        }
+        lock (_tokenLock)
+            _inFlightTokens.Remove(token);
         semaphore.Release();
     }
 
-    sealed class Lease(DecredSendTracker owner, SemaphoreSlim semaphore, string? token) : IDisposable
+    sealed class Lease(DecredSendTracker owner, SemaphoreSlim semaphore, string token) : IDisposable
     {
         int _disposed;
 

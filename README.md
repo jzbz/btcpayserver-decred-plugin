@@ -36,12 +36,13 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
    Each invoice reserves a fresh address past the wallet's gap limit, so when restoring from seed pass a raised gap limit (the compose fragment runs the wallet with `--gaplimit=200`) or funds received on later addresses will not be discovered.
 
-3. Install this fork's custom Docker Compose fragment as `decred.custom.yml` (`*.custom.yml` is git-ignored by `btcpayserver-docker`, so `btcpay-update.sh` will not overwrite or conflict with it):
+3. Install this fork's custom Docker Compose fragment from a release tag (replacing `v1.2.2` with the latest tag from [GitHub Releases](https://github.com/jzbz/btcpayserver-decred-plugin/releases)) as `decred.custom.yml` (`*.custom.yml` is git-ignored by `btcpayserver-docker`, so `btcpay-update.sh` will not overwrite or conflict with it):
 
    ```bash
    cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
-   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/master/docker-fragment/decred.yml \
+   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/v1.2.2/docker-fragment/decred.yml \
      -o docker-compose-generator/docker-fragments/decred.custom.yml
+   less docker-compose-generator/docker-fragments/decred.custom.yml
    ```
 
    Create two `0600` credential files alongside `$BTCPAY_BASE_DIRECTORY/.env`. Keeping them outside `.env` prevents `btcpay-setup.sh` and `btcpay-update.sh` from wiping them (both scripts rewrite `.env` from their own variable allowlist), and separating the wallet passphrase ensures the `btcpayserver` container never receives it:
@@ -80,8 +81,9 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
    To also pin TLS certificate validation between `btcpayserver` and `dcrwallet` using a dedicated cert-only volume (so `btcpayserver` never mounts `wallet.db` or `rpc.key`), install and enable the optional `opt-decred-tls-pin.custom.yml` fragment:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/master/docker-fragment/opt-decred-tls-pin.yml \
+   curl -fsSL https://raw.githubusercontent.com/jzbz/btcpayserver-decred-plugin/v1.2.2/docker-fragment/opt-decred-tls-pin.yml \
      -o docker-compose-generator/docker-fragments/opt-decred-tls-pin.custom.yml
+   less docker-compose-generator/docker-fragments/opt-decred-tls-pin.custom.yml
    btcpay-fragments add opt-decred-tls-pin.custom
    ```
 
@@ -110,17 +112,22 @@ Set these environment variables on your BTCPay Server instance:
 | `BTCPAY_DCR_WALLET_URI` | `dcrwallet` JSON-RPC endpoint (`https://` required when pinning a cert) | `https://dcrwallet:9110` |
 | `BTCPAY_DCR_RPC_USERNAME` | RPC username | `btcpay` |
 | `BTCPAY_DCR_RPC_PASSWORD` | RPC password (required; configured in `.env.decred-rpc` for Docker compose; no default) | `strong-rpc-password` |
-| `BTCPAY_DCR_RPC_CERT` | Optional path to `dcrwallet`'s `rpc.cert`; pins TLS validation to that certificate (fails closed if missing or paired with a non-`https://` URI) | `/etc/dcrwallet/rpc.cert` |
+| `BTCPAY_DCR_RPC_CERT` | Optional path to `dcrwallet`'s `rpc.cert`; pins TLS validation to that certificate (fails closed if missing, unreadable, or paired with a non-`https://` URI, and reloads automatically when created or rotated on disk) | `/etc/dcrwallet/rpc.cert` |
 
 Then install the plugin DLL by placing it in BTCPay Server's `Plugins` directory and restarting.
 
 ## Using dcrctl
 
-The Docker container includes `dcrctl` for direct wallet management. Run commands via `docker exec` (substituting your configured `BTCPAY_DCR_RPC_USERNAME` and `BTCPAY_DCR_RPC_PASSWORD`):
+The Docker container includes `dcrctl` for direct wallet management. To keep RPC credentials off command lines and out of shell history, extract `rpcuser`/`rpcpass` once from the container's runtime config into a `0600` `dcrctl.conf` inside the persistent wallet volume (excluding the wallet unlock `pass` line):
 
 ```bash
+docker exec btcpayserver_dcrwallet sh -c \
+  'umask 077 && sed -n "s/^username=/rpcuser=/p; s/^password=/rpcpass=/p" /tmp/dcrwallet-runtime.conf > /home/decred/.dcrwallet/dcrctl.conf'
+
 # Shorthand for running dcrctl against dcrwallet
-alias dcrctl-wallet="docker exec btcpayserver_dcrwallet dcrctl --wallet --rpcuser=btcpay --rpcpass=your-rpc-password"
+dcrctl-wallet() {
+  docker exec btcpayserver_dcrwallet dcrctl --wallet --configfile=/home/decred/.dcrwallet/dcrctl.conf "$@"
+}
 ```
 
 Common commands:

@@ -8,17 +8,7 @@ namespace BTCPayServer.Plugins.Decred.UnitTests;
 
 public static class DockerEntrypointTests
 {
-    static string FindRepoRoot()
-    {
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "docker-entrypoint.sh")))
-                return dir.FullName;
-            dir = dir.Parent;
-        }
-        throw new InvalidOperationException("Could not locate repository root containing docker-entrypoint.sh");
-    }
+    static string FindRepoRoot() => TestPaths.FindRepoRoot("docker-entrypoint.sh");
 
     [UnitTest]
     public static void Entrypoint_Writes0600ConfigAndKeepsSecretsOutOfArgvAndChildEnv()
@@ -297,6 +287,8 @@ public static class DockerEntrypointTests
         Assert.Contains("DCRWALLET_RPC_CERT: /rpc-cert/rpc.cert", tlsPin);
         Assert.Contains("BTCPAY_DCR_RPC_CERT: /etc/dcrwallet/rpc.cert", tlsPin);
         Assert.Contains("dcr_rpc_cert:/etc/dcrwallet:ro", tlsPin);
+        Assert.Contains("condition: service_healthy", tlsPin);
+        Assert.Contains("test -s /rpc-cert/rpc.cert", tlsPin);
         Assert.False(tlsPin.Contains("dcr_wallet:"),
             "opt-decred-tls-pin.yml must share only a cert-only volume, never dcr_wallet");
     }
@@ -421,6 +413,20 @@ public static class DockerEntrypointTests
             Assert.False(File.Exists(Path.Combine(certDir, "rpc.key")), "Private rpc.key must never be copied into cert dir");
             var conf = File.ReadAllText(confCopy);
             Assert.Contains($"rpccert=\"{exportedCert}\"", conf);
+
+            // Dangling symlink at DCRWALLET_RPC_CERT must not be followed.
+            if (!OperatingSystem.IsWindows())
+            {
+                var symlinkCert = Path.Combine(certDir, "dangling.cert");
+                var target = Path.Combine(tempDir, "must-not-be-created.txt");
+                File.CreateSymbolicLink(symlinkCert, target);
+                psi.Environment["DCRWALLET_RPC_CERT"] = symlinkCert;
+                using var symProc = Process.Start(psi)!;
+                var symErr = symProc.StandardError.ReadToEnd();
+                symProc.WaitForExit(5000);
+                Assert.Equal(0, symProc.ExitCode, $"Entrypoint failed with dangling cert symlink: {symErr}");
+                Assert.False(File.Exists(target), "Entrypoint must not follow dangling symlink at DCRWALLET_RPC_CERT");
+            }
         }
         finally
         {

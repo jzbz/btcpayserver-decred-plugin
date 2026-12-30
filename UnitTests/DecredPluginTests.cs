@@ -18,15 +18,32 @@ namespace BTCPayServer.Plugins.Decred.UnitTests;
 
 public static class DecredPluginTests
 {
-    static string CreateTempSelfSignedCertPem()
+    static X509Certificate2 CreateSelfSignedCert(string subject = "CN=localhost")
     {
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var req = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
-        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        var req = new CertificateRequest(subject, ecdsa, HashAlgorithmName.SHA256);
+        return req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+    }
+
+    static string CreateTempSelfSignedCertPem(string subject = "CN=localhost")
+    {
+        using var cert = CreateSelfSignedCert(subject);
         var pem = cert.ExportCertificatePem();
         var path = Path.GetTempFileName();
         File.WriteAllText(path, pem);
         return path;
+    }
+
+    static HttpClientHandler GetPrimaryHttpClientHandler(ServiceProvider sp, string clientName)
+    {
+        var handlerFactory = sp.GetRequiredService<IHttpMessageHandlerFactory>();
+        var handler = handlerFactory.CreateHandler(clientName);
+        HttpMessageHandler current = handler;
+        while (current is DelegatingHandler delegating && delegating.InnerHandler != null)
+            current = delegating.InnerHandler;
+        var primary = current as HttpClientHandler;
+        Assert.NotNull(primary, $"Expected primary HttpClientHandler for '{clientName}'");
+        return primary!;
     }
 
     static ServiceProvider BuildPluginServices()
@@ -80,23 +97,73 @@ public static class DecredPluginTests
     }
 
     [UnitTest]
-    public static void Configure_CertPinWithHttpsUri_Succeeds()
+    public static void Configure_CertPinWithHttpsUri_EnforcesPinAndReloadsRotatedCert()
     {
-        var certPath = CreateTempSelfSignedCertPem();
+        var certPath = Path.Combine(Path.GetTempPath(), $"dcr-cert-pin-{Guid.NewGuid():N}.pem");
+        using var certA = CreateSelfSignedCert("CN=dcrwallet-a");
+        using var certB = CreateSelfSignedCert("CN=dcrwallet-b");
         try
         {
+            // Boot-race resilience: missing cert path at startup must not crash plugin load,
+            // and must fail closed on TLS handshakes until the file appears.
             WithEnv("https://127.0.0.1:9110", "btcpay", "btcpay", certPath, () =>
             {
                 using var sp = BuildPluginServices();
                 var config = sp.GetRequiredService<DecredLikeConfiguration>();
                 Assert.True(config.DecredLikeConfigurationItems.ContainsKey("DCR"));
+                Assert.True(config.DecredLikeConfigurationItems["DCR"].HasCertificatePinning);
+                Assert.Null(config.DecredLikeConfigurationItems["DCR"].RpcCertificate);
+
+                using var primary = GetPrimaryHttpClientHandler(sp, "DCRclient");
+                var callback = primary.ServerCertificateCustomValidationCallback;
+                Assert.NotNull(callback);
+
+                // Missing file -> fails closed for all certificates.
+                Assert.False(callback!(null!, certA, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
+                Assert.False(callback!(null!, null, null, System.Net.Security.SslPolicyErrors.RemoteCertificateNotAvailable));
+
+                // Write certA -> accepts certA, rejects certB and null.
+                File.WriteAllText(certPath, certA.ExportCertificatePem());
+                Assert.True(callback!(null!, certA, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
+                Assert.False(callback!(null!, certB, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
+                Assert.False(callback!(null!, null, null, System.Net.Security.SslPolicyErrors.RemoteCertificateNotAvailable));
+
+                // Rotate to certB (bump timestamp to avoid coarse filesystem mtime granularity).
+                File.WriteAllText(certPath, certB.ExportCertificatePem());
+                File.SetLastWriteTimeUtc(certPath, DateTime.UtcNow.AddSeconds(2));
+                Assert.False(callback!(null!, certA, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
+                Assert.True(callback!(null!, certB, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
+            });
+
+            // Existing cert at startup populates RpcCertificate immediately.
+            WithEnv("https://127.0.0.1:9110", "btcpay", "btcpay", certPath, () =>
+            {
+                using var sp = BuildPluginServices();
+                var config = sp.GetRequiredService<DecredLikeConfiguration>();
                 Assert.NotNull(config.DecredLikeConfigurationItems["DCR"].RpcCertificate);
             });
         }
         finally
         {
-            File.Delete(certPath);
+            if (File.Exists(certPath))
+                File.Delete(certPath);
         }
+    }
+
+    [UnitTest]
+    public static void Configure_PartialRpcCredentials_ThrowsInvalidOperationException()
+    {
+        WithEnv("https://127.0.0.1:9110", "btcpay", "", null, () =>
+        {
+            using var sp = BuildPluginServices();
+            Assert.Throws<InvalidOperationException>(() => sp.GetRequiredService<DecredLikeConfiguration>());
+        });
+
+        WithEnv("https://127.0.0.1:9110", "", "secret-pass", null, () =>
+        {
+            using var sp = BuildPluginServices();
+            Assert.Throws<InvalidOperationException>(() => sp.GetRequiredService<DecredLikeConfiguration>());
+        });
     }
 
     [UnitTest]
@@ -161,12 +228,8 @@ public static class DecredPluginTests
     [UnitTest]
     public static void PluginMetadata_DoesNotBundleStaticManifestAndMatchesCsprojVersion()
     {
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Plugins", "Decred", "BTCPayServer.Plugins.Decred.csproj")))
-            dir = dir.Parent;
-        Assert.NotNull(dir, "Could not locate BTCPayServer.Plugins.Decred.csproj");
-
-        var pluginDir = Path.Combine(dir!.FullName, "Plugins", "Decred");
+        var root = TestPaths.FindRepoRoot("Plugins", "Decred", "BTCPayServer.Plugins.Decred.csproj");
+        var pluginDir = Path.Combine(root, "Plugins", "Decred");
         var staticManifestPath = Path.Combine(pluginDir, "BTCPayServer.Plugins.Decred.json");
         Assert.False(File.Exists(staticManifestPath),
             "Static BTCPayServer.Plugins.Decred.json must not be bundled inside .btcpay; " +

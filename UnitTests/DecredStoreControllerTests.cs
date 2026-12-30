@@ -267,6 +267,7 @@ public static class DecredStoreControllerTests
             isServerAdmin: true, initialAccount: "default", rpcHandler: handler, sendTracker: tracker);
 
         controller.ModelState.SetModelValue(nameof(DecredWalletSendViewModel.SubmissionToken), token, token);
+        controller.ModelState.MarkFieldValid(nameof(DecredWalletSendViewModel.SubmissionToken));
         var model = new DecredWalletSendViewModel
         {
             DestinationAddress = "DsValidDest",

@@ -14,6 +14,10 @@ public static class DecredWalletRpcExtensions
         this JsonRpcClient client, CancellationToken cancellationToken = default) =>
         client.SendCommandAsync<SyncStatusResponse>("syncstatus", cancellationToken: cancellationToken);
 
+    public static Task<WalletInfoResponse?> GetWalletInfoAsync(
+        this JsonRpcClient client, CancellationToken cancellationToken = default) =>
+        client.SendCommandAsync<WalletInfoResponse>("walletinfo", cancellationToken: cancellationToken);
+
     public static Task<GetBalanceResponse?> GetBalanceAsync(
         this JsonRpcClient client, CancellationToken cancellationToken = default) =>
         client.SendCommandAsync<GetBalanceResponse>("getbalance", cancellationToken: cancellationToken);
@@ -32,6 +36,11 @@ public static class DecredWalletRpcExtensions
     public static Task CreateNewAccountAsync(
         this JsonRpcClient client, string accountName, CancellationToken cancellationToken = default) =>
         client.SendCommandAsync("createnewaccount", [accountName], cancellationToken);
+
+    public static Task ImportXpubAsync(
+        this JsonRpcClient client, string accountName, string extendedPublicKey,
+        CancellationToken cancellationToken = default) =>
+        client.SendCommandAsync("importxpub", [accountName, extendedPublicKey], cancellationToken);
 
     public static Task<string?> GetNewAddressAsync(
         this JsonRpcClient client, string accountName, string gapPolicy = "ignore",

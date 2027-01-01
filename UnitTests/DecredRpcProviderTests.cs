@@ -62,6 +62,9 @@ public static class DecredRpcProviderTests
                 syncStarted.TrySetResult();
                 return await syncGate.Task;
             }
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             throw new InvalidOperationException($"Unexpected method {method}");
         });
 
@@ -103,6 +106,9 @@ public static class DecredRpcProviderTests
                     """{"result":{"version":1,"blocks":500,"balance":0,"txfee":0},"error":null}""");
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse("Service Unavailable", HttpStatusCode.ServiceUnavailable);
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             throw new InvalidOperationException($"Unexpected method {method}");
         });
 
@@ -130,6 +136,9 @@ public static class DecredRpcProviderTests
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse(
                     """{"result":null,"error":{"code":-32601,"message":"Method not found"}}""");
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":null,"error":{"code":-32601,"message":"Method not found"}}""");
             throw new InvalidOperationException($"Unexpected method {method}");
         });
 
@@ -154,6 +163,9 @@ public static class DecredRpcProviderTests
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse(
                     """{"result":{"synced":false,"initialblockdownload":true,"headersfetchprogress":0.425},"error":null}""");
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             throw new InvalidOperationException($"Unexpected method {method}");
         });
 
@@ -252,5 +264,108 @@ public static class DecredRpcProviderTests
         await Assert.ThrowsAsync<OperationCanceledException>(() => provider.UpdateSummary("DCR", cts.Token));
         Assert.Equal(0, logger.Entries.Count, "Shutdown cancellation must not log spurious wallet failure warnings");
         Assert.Null(provider.GetSummary("DCR"));
+    }
+
+    [UnitTest]
+    public static async Task UpdateSummary_DetectsWatchingOnlyWalletFromWalletInfo()
+    {
+        // Case 1: dcrwallet watching-only omits "cointype" (omitempty on 0) and reports unlocked=false.
+        var omittedCoinTypeHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            return method switch
+            {
+                "getinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":900,"balance":0,"txfee":0.0001},"error":null}"""),
+                "syncstatus" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}"""),
+                "walletinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":false,"txfee":0.0001},"error":null}"""),
+                _ => throw new InvalidOperationException($"Unexpected method {method}")
+            };
+        });
+
+        var woProvider = CreateProvider(omittedCoinTypeHandler);
+        await woProvider.UpdateSummary("DCR");
+        var woSummary = woProvider.GetSummary("DCR");
+        Assert.NotNull(woSummary);
+        Assert.True(woSummary.WalletAvailable);
+        Assert.True(woSummary.Synced);
+        Assert.True(woSummary.IsWatchingOnly, "Omitted cointype + unlocked=false must be detected as watch-only");
+
+        // Case 2: explicit cointype=0 + unlocked=false is also watch-only.
+        var explicitZeroHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            return method switch
+            {
+                "getinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":901,"balance":0,"txfee":0.0001},"error":null}"""),
+                "syncstatus" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}"""),
+                "walletinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":false,"cointype":0,"txfee":0.0001},"error":null}"""),
+                _ => throw new InvalidOperationException($"Unexpected method {method}")
+            };
+        });
+
+        var zeroProvider = CreateProvider(explicitZeroHandler);
+        await zeroProvider.UpdateSummary("DCR");
+        Assert.True(zeroProvider.GetSummary("DCR")!.IsWatchingOnly);
+
+        // Case 3: locked hot wallet (unlocked=false, cointype=42) is NOT watch-only.
+        var lockedHotHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            return method switch
+            {
+                "getinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":902,"balance":0,"txfee":0.0001},"error":null}"""),
+                "syncstatus" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}"""),
+                "walletinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":false,"cointype":42,"txfee":0.0001},"error":null}"""),
+                _ => throw new InvalidOperationException($"Unexpected method {method}")
+            };
+        });
+
+        var lockedHotProvider = CreateProvider(lockedHotHandler);
+        await lockedHotProvider.UpdateSummary("DCR");
+        Assert.False(lockedHotProvider.GetSummary("DCR")!.IsWatchingOnly,
+            "Locked hot wallet with non-zero cointype must not be classified as watch-only");
+
+        // Case 4: transient walletinfo failure preserves IsWatchingOnly while marking unavailable.
+        int callCount = 0;
+        var transientHandler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            if (method == "walletinfo")
+            {
+                if (System.Threading.Interlocked.Increment(ref callCount) > 1)
+                    return StubHttpMessageHandler.JsonResponse("Service Unavailable", HttpStatusCode.ServiceUnavailable);
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":false,"txfee":0.0001},"error":null}""");
+            }
+            if (method == "getinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":903,"balance":0,"txfee":0.0001},"error":null}""");
+            if (method == "syncstatus")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            throw new InvalidOperationException($"Unexpected method {method}");
+        });
+
+        var transientProvider = CreateProvider(transientHandler);
+        await transientProvider.UpdateSummary("DCR");
+        Assert.True(transientProvider.GetSummary("DCR")!.IsWatchingOnly);
+        await transientProvider.UpdateSummary("DCR");
+        var offline = transientProvider.GetSummary("DCR")!;
+        Assert.False(offline.WalletAvailable);
+        Assert.True(offline.IsWatchingOnly,
+            "Transient outage must preserve IsWatchingOnly so Send stays hidden while offline");
     }
 }

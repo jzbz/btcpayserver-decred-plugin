@@ -29,6 +29,7 @@
     var isSendActive = isDecredSection &&
                        string.Equals(currentAction, nameof(DecredLikeStoreController.WalletSend), StringComparison.OrdinalIgnoreCase);
     var isSettingsActive = isDecredSection && !isSendActive;
+    var isWatchingOnly = summary is { IsWatchingOnly: true };
     var isServerAdmin = isDecredSection &&
                         (await AuthorizationService.AuthorizeAsync(User, Policies.CanModifyServerSettings)).Succeeded;
 
@@ -40,7 +41,7 @@
             <span>Decred</span>
         </a>
     </li>
-    @if (isDecredSection && isServerAdmin)
+    @if (isDecredSection && isServerAdmin && !isWatchingOnly)
     {
         <li class="nav-item nav-item-sub">
             <a class="nav-link @(isSendActive ? "active" : "")"

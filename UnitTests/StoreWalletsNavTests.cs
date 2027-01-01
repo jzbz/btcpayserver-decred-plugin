@@ -42,6 +42,8 @@ public static class StoreWalletsNavTests
         Assert.Contains("isSettingsActive ? \"active\" : \"\"", viewContent);
         Assert.Contains("isSendActive ? \"active\" : \"\"", viewContent);
         Assert.Contains("nav-item-sub", viewContent);
+        Assert.Contains("IsWatchingOnly", viewContent);
+        Assert.Contains("isServerAdmin && !isWatchingOnly", viewContent);
     }
 
     [UnitTest]
@@ -73,6 +75,9 @@ public static class StoreWalletsNavTests
         Assert.Contains("vc:qr-code", settings);
         Assert.Contains("ToBrowserDate()", settings);
         Assert.Contains("float.IsFinite", settings);
+        Assert.Contains("ImportXpubAccount", settings);
+        Assert.Contains("Watch-only", settings);
+        Assert.Contains("!Model.IsWatchingOnly", settings);
 
         var send = File.ReadAllText(Path.Combine(viewsDir, "WalletSend.cshtml"));
         Assert.Contains("<partial name=\"_StatusMessage\" />", send);
@@ -86,6 +91,7 @@ public static class StoreWalletsNavTests
         Assert.Contains("btcpay-status--", sync);
         Assert.Contains("progress-bar", sync);
         Assert.Contains("float.IsFinite", sync);
+        Assert.Contains("IsWatchingOnly", sync);
 
         var svg = File.ReadAllText(Path.Combine(pluginDir, "decred.svg"));
         Assert.Contains("<circle ", svg);

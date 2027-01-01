@@ -7,7 +7,9 @@
 # dcrwallet runs in SPV mode - no dcrd node required.
 # Credentials are loaded from separate 0600 env files alongside .env so
 # btcpay-setup.sh / btcpay-update.sh never overwrite them and btcpayserver
-# never receives the wallet unlock passphrase.
+# never receives the wallet unlock passphrase. For a watch-only wallet created
+# with `dcrwallet --createwatchingonly`, leave .env.decred-wallet empty (do not
+# set BTCPAY_DCR_WALLET_PASSPHRASE).
 # To pin TLS validation to dcrwallet's rpc.cert via a cert-only shared volume,
 # also enable opt-decred-tls-pin.custom.yml.
 

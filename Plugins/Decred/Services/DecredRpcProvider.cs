@@ -85,6 +85,7 @@ public class DecredRpcProvider
                     WalletAvailable = false,
                     Synced = false,
                     WalletHeight = previous?.WalletHeight ?? 0,
+                    IsWatchingOnly = previous?.IsWatchingOnly ?? false,
                     UpdatedAt = previous?.UpdatedAt ?? default
                 };
                 return;
@@ -92,11 +93,13 @@ public class DecredRpcProvider
 
             var infoTask = walletClient.GetInfoAsync(cancellationToken);
             var syncTask = FetchSyncStatusAsync(walletClient, cancellationToken);
-            await Task.WhenAll(infoTask, syncTask);
+            var walletInfoTask = FetchWalletInfoAsync(walletClient, cancellationToken);
+            await Task.WhenAll(infoTask, syncTask, walletInfoTask);
 
             var walletInfo = await infoTask
                 ?? throw new InvalidOperationException("Wallet getinfo returned null.");
             var (hasSyncStatus, syncStatus) = await syncTask;
+            var (hasWalletInfo, detailedWalletInfo) = await walletInfoTask;
 
             bool synced;
             float? headersFetchProgress = null;
@@ -113,12 +116,21 @@ public class DecredRpcProvider
                 synced = walletInfo.Blocks > 0;
             }
 
+            bool isWatchingOnly = false;
+            if (hasWalletInfo)
+            {
+                if (detailedWalletInfo == null)
+                    throw new InvalidOperationException("Wallet walletinfo returned null.");
+                isWatchingOnly = detailedWalletInfo.IsWatchingOnly;
+            }
+
             updated = new DecredLikeSummary
             {
                 WalletHeight = walletInfo.Blocks,
                 WalletAvailable = true,
                 Synced = synced,
                 HeadersFetchProgress = headersFetchProgress,
+                IsWatchingOnly = isWatchingOnly,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
         }
@@ -129,6 +141,7 @@ public class DecredRpcProvider
                 WalletAvailable = false,
                 Synced = false,
                 WalletHeight = previous?.WalletHeight ?? 0,
+                IsWatchingOnly = previous?.IsWatchingOnly ?? false,
                 UpdatedAt = previous?.UpdatedAt ?? default
             };
             _logger.LogWarning(ex, "Failed to get wallet info for {CryptoCode}", cryptoCode);
@@ -156,6 +169,20 @@ public class DecredRpcProvider
             return (false, null);
         }
     }
+
+    static async Task<(bool Supported, WalletInfoResponse? Info)> FetchWalletInfoAsync(
+        JsonRpcClient walletClient, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var info = await walletClient.GetWalletInfoAsync(cancellationToken);
+            return (true, info);
+        }
+        catch (JsonRpcException ex) when (ex.IsRpcError && ex.Code == -32601)
+        {
+            return (false, null);
+        }
+    }
 }
 
 public sealed record DecredLikeSummary
@@ -163,6 +190,7 @@ public sealed record DecredLikeSummary
     public bool Synced { get; init; }
     public long WalletHeight { get; init; }
     public float? HeadersFetchProgress { get; init; }
+    public bool IsWatchingOnly { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }
     public bool WalletAvailable { get; init; }
 }

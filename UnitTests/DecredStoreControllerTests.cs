@@ -86,19 +86,28 @@ public static class DecredStoreControllerTests
         System.Net.Http.HttpMessageHandler rpcHandler = null,
         IDecredAccountAssignmentStore accountStore = null,
         DecredSendTracker sendTracker = null,
-        Func<StoreData, Task> updateStoreOverride = null)
+        Func<StoreData, Task> updateStoreOverride = null,
+        DecredRpcProvider rpcProviderOverride = null)
     {
-        var config = new DecredLikeConfiguration();
-        System.Net.Http.IHttpClientFactory httpFactory = new EmptyHttpClientFactory();
-        if (rpcHandler != null)
+        DecredRpcProvider rpcProvider;
+        if (rpcProviderOverride != null)
         {
-            config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
-            {
-                WalletRpcUri = new Uri("https://127.0.0.1:9110")
-            };
-            httpFactory = new FixedHttpClientFactory(new System.Net.Http.HttpClient(rpcHandler));
+            rpcProvider = rpcProviderOverride;
         }
-        var rpcProvider = new DecredRpcProvider(config, httpFactory, NullLogger<DecredRpcProvider>.Instance);
+        else
+        {
+            var config = new DecredLikeConfiguration();
+            System.Net.Http.IHttpClientFactory httpFactory = new EmptyHttpClientFactory();
+            if (rpcHandler != null)
+            {
+                config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+                {
+                    WalletRpcUri = new Uri("https://127.0.0.1:9110")
+                };
+                httpFactory = new FixedHttpClientFactory(new System.Net.Http.HttpClient(rpcHandler));
+            }
+            rpcProvider = new DecredRpcProvider(config, httpFactory, NullLogger<DecredRpcProvider>.Instance);
+        }
         var network = new DecredLikeSpecificBtcPayNetwork { CryptoCode = "DCR", Divisibility = 8 };
         var handler = new DecredLikePaymentMethodHandler(network, rpcProvider, accountStore);
         var handlers = new PaymentMethodHandlerDictionary([handler]);
@@ -740,5 +749,142 @@ public static class DecredStoreControllerTests
         Assert.False(precController.ModelState.IsValid);
         Assert.Contains("8 decimal places", precController.ModelState[nameof(DecredWalletSendViewModel.Amount)]?.Errors[0].ErrorMessage);
         Assert.Equal(0, sendCalls);
+    }
+
+    [UnitTest]
+    public static async Task WatchingOnlyWallet_BlocksSendAndCreateAccountAndPopulatesViewModel()
+    {
+        var rpcCalls = new List<string>();
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var method = (string)JObject.Parse(body)["method"];
+            rpcCalls.Add(method);
+            return method switch
+            {
+                "getinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"version":1,"blocks":500,"balance":5.0,"txfee":0.0001},"error":null}"""),
+                "syncstatus" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}"""),
+                "walletinfo" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":false,"txfee":0.0001},"error":null}"""),
+                "getbalance" => StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"balances":[{"accountname":"default","spendable":5.0,"total":5.0,"unconfirmed":0.0}]},"error":null}"""),
+                "listtransactions" => StubHttpMessageHandler.JsonResponse("""{"result":[],"error":null}"""),
+                _ => throw new InvalidOperationException($"Unexpected method {method}")
+            };
+        });
+
+        var config = new DecredLikeConfiguration();
+        config.DecredLikeConfigurationItems["DCR"] = new DecredLikeConfigurationItem
+        {
+            WalletRpcUri = new Uri("https://127.0.0.1:9110")
+        };
+        var rpcProvider = new DecredRpcProvider(
+            config,
+            new FixedHttpClientFactory(new System.Net.Http.HttpClient(handler)),
+            NullLogger<DecredRpcProvider>.Instance);
+        await rpcProvider.UpdateSummary("DCR");
+        Assert.True(rpcProvider.GetSummary("DCR")!.IsWatchingOnly);
+
+        var (controller, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcProviderOverride: rpcProvider);
+
+        // Settings view reflects watch-only mode.
+        var settingsResult = await controller.GetStoreDecredLikePaymentMethod("DCR") as ViewResult;
+        Assert.NotNull(settingsResult);
+        var model = settingsResult.Model as DecredStoreViewModel;
+        Assert.NotNull(model);
+        Assert.True(model.IsWatchingOnly);
+
+        rpcCalls.Clear();
+
+        // GET WalletSend redirects with watch-only notice and calls no RPCs.
+        var sendGet = await controller.WalletSend("DCR") as RedirectToActionResult;
+        Assert.NotNull(sendGet);
+        Assert.Equal(nameof(DecredLikeStoreController.GetStoreDecredLikePaymentMethod), sendGet.ActionName);
+        Assert.Contains("watch-only", controller.TempData[WellKnownTempData.ErrorMessage] as string);
+        Assert.Equal(0, rpcCalls.Count);
+
+        // POST WalletSend redirects with watch-only notice and never calls sendfrom.
+        var sendPost = await controller.WalletSend("DCR", new DecredWalletSendViewModel
+        {
+            DestinationAddress = "DsValidDest",
+            Amount = 1.0m
+        }) as RedirectToActionResult;
+        Assert.NotNull(sendPost);
+        Assert.Contains("watch-only", controller.TempData[WellKnownTempData.ErrorMessage] as string);
+        Assert.Equal(0, rpcCalls.Count);
+
+        // CreateAccount redirects with watch-only notice and never calls createnewaccount.
+        var createAcct = await controller.CreateAccount("DCR", "store-2") as RedirectToActionResult;
+        Assert.NotNull(createAcct);
+        Assert.Contains("watch-only", controller.TempData[WellKnownTempData.ErrorMessage] as string);
+        Assert.Equal(0, rpcCalls.Count);
+    }
+
+    [UnitTest]
+    public static async Task ImportXpubAccount_ValidatesKeyAndImportsOverRpc()
+    {
+        // Action must require CanModifyServerSettings and anti-forgery.
+        var method = typeof(DecredLikeStoreController).GetMethod(nameof(DecredLikeStoreController.ImportXpubAccount));
+        Assert.NotNull(method);
+        var authAttrs = method.GetCustomAttributes<AuthorizeAttribute>().ToArray();
+        Assert.True(authAttrs.Any(a => a.Policy == Policies.CanModifyServerSettings),
+            "ImportXpubAccount must be restricted to server administrators");
+        Assert.NotNull(method.GetCustomAttribute<ValidateAntiForgeryTokenAttribute>());
+
+        var validDpub = DecredExtendedKeyValidatorTests.MakeExtendedKey(0x02fda926, 0x02);
+        var invalidDprv = DecredExtendedKeyValidatorTests.MakeExtendedKey(0x02fda4e8, 0x00);
+
+        string capturedName = null;
+        string capturedKey = null;
+        int importCalls = 0;
+
+        var handler = new StubHttpMessageHandler(async (req, _) =>
+        {
+            var body = await req.Content!.ReadAsStringAsync();
+            var parsed = JObject.Parse(body);
+            Assert.Equal("importxpub", (string)parsed["method"]);
+            importCalls++;
+            capturedName = (string)parsed["params"]![0];
+            capturedKey = (string)parsed["params"]![1];
+            return StubHttpMessageHandler.JsonResponse("""{"result":null,"error":null}""");
+        });
+
+        var (controller, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcHandler: handler);
+
+        // Private extended key rejected locally before any RPC call and never echoed.
+        var privRes = await controller.ImportXpubAccount("DCR", "cold-store", invalidDprv) as RedirectToActionResult;
+        Assert.NotNull(privRes);
+        Assert.Equal(0, importCalls);
+        var privErr = controller.TempData[WellKnownTempData.ErrorMessage] as string;
+        Assert.Contains("Private extended keys cannot be imported", privErr);
+        Assert.False(privErr.Contains(invalidDprv, StringComparison.Ordinal));
+
+        // Reserved "imported" account name rejected locally.
+        var reservedRes = await controller.ImportXpubAccount("DCR", "imported", validDpub) as RedirectToActionResult;
+        Assert.NotNull(reservedRes);
+        Assert.Equal(0, importCalls);
+        Assert.Contains("reserved", controller.TempData[WellKnownTempData.ErrorMessage] as string);
+
+        // Valid dpub succeeds with trimmed name and key.
+        var okRes = await controller.ImportXpubAccount("DCR", "  cold-store  ", $"  {validDpub}  ") as RedirectToActionResult;
+        Assert.NotNull(okRes);
+        Assert.Equal(1, importCalls);
+        Assert.Equal("cold-store", capturedName);
+        Assert.Equal(validDpub, capturedKey);
+        Assert.Contains("Imported watch-only account 'cold-store'", controller.TempData[WellKnownTempData.SuccessMessage] as string);
+
+        // RPC error (e.g., wrong network) is surfaced cleanly.
+        var errHandler = new StubHttpMessageHandler(_ =>
+            StubHttpMessageHandler.JsonResponse(
+                """{"result":null,"error":{"code":-4,"message":"the provided serialized extended key is for the wrong network"}}"""));
+        var (errController, _, _) = CreateController(
+            isServerAdmin: true, initialAccount: "default", rpcHandler: errHandler);
+        var errRes = await errController.ImportXpubAccount("DCR", "testnet-acct", validDpub) as RedirectToActionResult;
+        Assert.NotNull(errRes);
+        Assert.Contains("wrong network", errController.TempData[WellKnownTempData.ErrorMessage] as string);
     }
 }

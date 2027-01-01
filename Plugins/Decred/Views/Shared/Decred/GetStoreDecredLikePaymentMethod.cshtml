@@ -53,6 +53,10 @@
         <div class="d-flex align-items-center gap-2">
             <img src="~/decred.svg" alt="@Model.CryptoCode" width="28" height="28" class="rounded-circle flex-shrink-0" />
             <h2 class="mb-0">Decred (@Model.CryptoCode)</h2>
+            @if (Model.IsWatchingOnly)
+            {
+                <span class="badge bg-info text-dark">Watch-only</span>
+            }
         </div>
         <div class="d-flex align-items-center gap-2 text-secondary small">
             <span class="btcpay-status btcpay-status--@walletStatus"></span>
@@ -75,7 +79,7 @@
         </div>
     </div>
     <div class="d-flex align-items-center gap-2">
-        @if (Model.IsServerAdmin)
+        @if (Model.IsServerAdmin && !Model.IsWatchingOnly)
         {
             <a asp-controller="DecredLikeStore" asp-action="WalletSend"
                asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
@@ -106,7 +110,7 @@
                 {
                     <div class="d-flex flex-wrap align-items-end justify-content-between gap-3 mb-4">
                         <div>
-                            <div class="text-secondary small mb-1">Spendable balance (@Model.AccountName)</div>
+                            <div class="text-secondary small mb-1">@(Model.IsWatchingOnly ? "Confirmed balance" : "Spendable balance") (@Model.AccountName)</div>
                             @if (Model.BalanceLoadFailed)
                             {
                                 <div class="text-warning small">Could not load wallet balance and accounts from dcrwallet.</div>
@@ -133,22 +137,32 @@
                         </div>
 
                         <div class="d-flex flex-wrap gap-2">
-                            <a asp-controller="DecredLikeStore" asp-action="WalletSend"
-                               asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
-                               class="btn btn-primary d-inline-flex align-items-center gap-1">
-                                <vc:icon symbol="payment-send" />
-                                <span>Send</span>
-                            </a>
+                            @if (!Model.IsWatchingOnly)
+                            {
+                                <a asp-controller="DecredLikeStore" asp-action="WalletSend"
+                                   asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                                   class="btn btn-primary d-inline-flex align-items-center gap-1">
+                                    <vc:icon symbol="payment-send" />
+                                    <span>Send</span>
+                                </a>
+                            }
                             <form method="post" asp-controller="DecredLikeStore" asp-action="GenerateReceiveAddress"
                                   asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
                                   asp-antiforgery="true">
-                                <button type="submit" class="btn btn-secondary d-inline-flex align-items-center gap-1">
+                                <button type="submit" class="btn @(Model.IsWatchingOnly ? "btn-primary" : "btn-secondary") d-inline-flex align-items-center gap-1">
                                     <vc:icon symbol="payment-receive" />
                                     <span>Receive</span>
                                 </button>
                             </form>
                         </div>
                     </div>
+
+                    @if (Model.IsWatchingOnly)
+                    {
+                        <div class="text-secondary small mb-4">
+                            Watch-only wallet (no private keys stored on the server). Spend received funds from your external or hardware wallet.
+                        </div>
+                    }
 
                     @if (!Model.Synced && syncProgressPct.HasValue)
                     {
@@ -172,12 +186,15 @@
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-4">
                         <span class="text-secondary">dcrwallet is currently unreachable.</span>
                         <div class="d-flex flex-wrap gap-2">
-                            <a asp-controller="DecredLikeStore" asp-action="WalletSend"
-                               asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
-                               class="btn btn-secondary d-inline-flex align-items-center gap-1">
-                                <vc:icon symbol="payment-send" />
-                                <span>Send</span>
-                            </a>
+                            @if (!Model.IsWatchingOnly)
+                            {
+                                <a asp-controller="DecredLikeStore" asp-action="WalletSend"
+                                   asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                                   class="btn btn-secondary d-inline-flex align-items-center gap-1">
+                                    <vc:icon symbol="payment-send" />
+                                    <span>Send</span>
+                                </a>
+                            }
                             <form method="post" asp-controller="DecredLikeStore" asp-action="GenerateReceiveAddress"
                                   asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
                                   asp-antiforgery="true">
@@ -245,20 +262,49 @@
 
                 <hr class="my-4" />
 
-                <form method="post" asp-controller="DecredLikeStore" asp-action="CreateAccount"
+                @if (!Model.IsWatchingOnly)
+                {
+                    <form method="post" asp-controller="DecredLikeStore" asp-action="CreateAccount"
+                          asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
+                          asp-antiforgery="true" class="mb-4">
+                        <label for="NewAccountName" class="form-label">Create Wallet Account</label>
+                        <div class="input-group">
+                            <input id="NewAccountName" name="newAccountName" type="text" class="form-control"
+                                   placeholder="e.g. store-2" required />
+                            <button type="submit" class="btn btn-secondary d-inline-flex align-items-center gap-1">
+                                <vc:icon symbol="actions-add" />
+                                <span>Create Account</span>
+                            </button>
+                        </div>
+                        <div class="form-text">
+                            Creates a new account in the shared dcrwallet instance for per-store fund separation.
+                        </div>
+                    </form>
+                }
+
+                <form method="post" asp-controller="DecredLikeStore" asp-action="ImportXpubAccount"
                       asp-route-storeId="@storeId" asp-route-cryptoCode="@Model.CryptoCode"
                       asp-antiforgery="true">
-                    <label for="NewAccountName" class="form-label">Create Wallet Account</label>
-                    <div class="input-group">
-                        <input id="NewAccountName" name="newAccountName" type="text" class="form-control"
-                               placeholder="e.g. store-2" required />
-                        <button type="submit" class="btn btn-secondary d-inline-flex align-items-center gap-1">
-                            <vc:icon symbol="actions-add" />
-                            <span>Create Account</span>
-                        </button>
+                    <label for="XpubAccountName" class="form-label">Import Watch-Only Account (dpub)</label>
+                    <div class="row g-2">
+                        <div class="col-sm-4">
+                            <input id="XpubAccountName" name="xpubAccountName" type="text" class="form-control"
+                                   placeholder="e.g. cold-store" required />
+                        </div>
+                        <div class="col-sm-8">
+                            <div class="input-group">
+                                <input id="ExtendedPublicKey" name="extendedPublicKey" type="text"
+                                       class="form-control font-monospace" placeholder="dpub..."
+                                       autocomplete="off" spellcheck="false" required />
+                                <button type="submit" class="btn btn-secondary d-inline-flex align-items-center gap-1">
+                                    <vc:icon symbol="actions-add" />
+                                    <span>Import</span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
                     <div class="form-text">
-                        Creates a new account in the shared dcrwallet instance for per-store fund separation.
+                        Imports a Decred account extended public key (<code>dpub</code> / <code>tpub</code>) from a BIP-39 wallet, hardware wallet, or Decrediton without storing private keys on the server. Use a fresh unused account per store; if the key already has prior transactions, run <code>dcrctl --wallet rescanwallet</code>.
                     </div>
                 </form>
             </div>
@@ -286,7 +332,7 @@
                                 }
                                 @foreach (var acct in Model.AvailableAccounts)
                                 {
-                                    <option value="@acct.Name">@acct.Name (@acct.Spendable @Model.CryptoCode spendable)</option>
+                                    <option value="@acct.Name">@acct.Name (@acct.Spendable @Model.CryptoCode @(Model.IsWatchingOnly ? "confirmed" : "spendable"))</option>
                                 }
                             </select>
                         }

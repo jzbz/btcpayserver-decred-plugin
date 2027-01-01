@@ -105,6 +105,9 @@ public class DecredLikeStoreController : Controller
         RedirectToAction(nameof(GetStoreDecredLikePaymentMethod),
             new { storeId = StoreData.Id, cryptoCode });
 
+    bool IsWatchingOnly(string cryptoCode) =>
+        _rpcProvider.GetSummary(cryptoCode)?.IsWatchingOnly ?? false;
+
     [HttpGet("")]
     public async Task<IActionResult> GetStoreDecredLikePaymentMethod(string cryptoCode)
     {
@@ -213,6 +216,13 @@ public class DecredLikeStoreController : Controller
         if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
+        if (IsWatchingOnly(cryptoCode))
+        {
+            TempData[WellKnownTempData.ErrorMessage] =
+                "Cannot create seed-derived accounts on a watch-only wallet. Import an account extended public key (dpub) instead.";
+            return RedirectToSettings(cryptoCode);
+        }
+
         var trimmed = newAccountName?.Trim();
         if (string.IsNullOrWhiteSpace(trimmed))
         {
@@ -234,6 +244,56 @@ public class DecredLikeStoreController : Controller
             _logger.LogWarning(ex, "Transport error creating {CryptoCode} wallet account {AccountName}",
                 cryptoCode, trimmed);
             TempData[WellKnownTempData.ErrorMessage] = "Could not reach the wallet to create the account.";
+        }
+
+        return RedirectToSettings(cryptoCode);
+    }
+
+    [HttpPost("accounts/import-xpub")]
+    [ValidateAntiForgeryToken]
+    [Authorize(Policy = Policies.CanModifyServerSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    public async Task<IActionResult> ImportXpubAccount(
+        string cryptoCode, string? xpubAccountName, string? extendedPublicKey)
+    {
+        if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
+            return NotFound();
+
+        var trimmedName = xpubAccountName?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmedName))
+        {
+            TempData[WellKnownTempData.ErrorMessage] = "Account name is required.";
+            return RedirectToSettings(cryptoCode);
+        }
+
+        if (string.Equals(trimmedName, "imported", StringComparison.Ordinal))
+        {
+            TempData[WellKnownTempData.ErrorMessage] = "Account name 'imported' is reserved by dcrwallet.";
+            return RedirectToSettings(cryptoCode);
+        }
+
+        if (!DecredExtendedKeyValidator.TryValidatePublicKey(extendedPublicKey, out var keyError))
+        {
+            TempData[WellKnownTempData.ErrorMessage] = keyError;
+            return RedirectToSettings(cryptoCode);
+        }
+
+        try
+        {
+            await walletClient.ImportXpubAsync(trimmedName, extendedPublicKey!.Trim());
+            TempData[WellKnownTempData.SuccessMessage] =
+                $"Imported watch-only account '{trimmedName}'. Fresh accounts can receive payments immediately; " +
+                "if this key already has prior transactions, run 'dcrctl --wallet rescanwallet' to scan historical blocks.";
+        }
+        catch (JsonRpcException ex)
+        {
+            TempData[WellKnownTempData.ErrorMessage] = $"Failed to import watch-only account: {ex.Message}";
+        }
+        catch (Exception ex)
+        {
+            // Never log the extended key string in case a user mistyped sensitive data.
+            _logger.LogWarning(ex, "Transport error importing {CryptoCode} watch-only account {AccountName}",
+                cryptoCode, trimmedName);
+            TempData[WellKnownTempData.ErrorMessage] = "Could not reach the wallet to import the watch-only account.";
         }
 
         return RedirectToSettings(cryptoCode);
@@ -283,6 +343,13 @@ public class DecredLikeStoreController : Controller
         if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
 
+        if (IsWatchingOnly(cryptoCode))
+        {
+            TempData[WellKnownTempData.ErrorMessage] =
+                "Sending is disabled because the connected Decred wallet is watch-only (no private keys). Spend funds from your external or hardware wallet.";
+            return RedirectToSettings(cryptoCode);
+        }
+
         var accountName = await GetConfiguredAccountAsync(cryptoCode);
         var model = new DecredWalletSendViewModel
         {
@@ -303,6 +370,13 @@ public class DecredLikeStoreController : Controller
     {
         if (!TryResolveWalletClient(cryptoCode, out cryptoCode, out var walletClient))
             return NotFound();
+
+        if (IsWatchingOnly(cryptoCode))
+        {
+            TempData[WellKnownTempData.ErrorMessage] =
+                "Sending is disabled because the connected Decred wallet is watch-only (no private keys). Spend funds from your external or hardware wallet.";
+            return RedirectToSettings(cryptoCode);
+        }
 
         model.CryptoCode = cryptoCode;
         // The source account comes from the store configuration, never from the form.
@@ -490,6 +564,7 @@ public class DecredLikeStoreController : Controller
         model.Synced = summary?.Synced ?? false;
         model.WalletHeight = summary?.WalletHeight ?? 0;
         model.HeadersFetchProgress = summary?.HeadersFetchProgress;
+        model.IsWatchingOnly = summary?.IsWatchingOnly ?? false;
     }
 
     async Task PopulateAdminWalletDetails(string cryptoCode, DecredStoreViewModel model,
@@ -620,6 +695,7 @@ public class DecredStoreViewModel
     public bool IsServerAdmin { get; set; }
     public bool WalletAvailable { get; set; }
     public bool Synced { get; set; }
+    public bool IsWatchingOnly { get; set; }
     public long WalletHeight { get; set; }
     public float? HeadersFetchProgress { get; set; }
     public decimal SpendableBalance { get; set; }

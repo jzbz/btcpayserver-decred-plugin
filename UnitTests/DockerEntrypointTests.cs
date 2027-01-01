@@ -228,21 +228,29 @@ public static class DockerEntrypointTests
                 File.SetUnixFileMode(stubBin,
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
-            var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --create")
+            foreach (var flag in new[] { "--create", "--createwatchingonly" })
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
-            psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
-            psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
-            psi.Environment["BTCPAY_DCR_WALLET_PASSPHRASE"] = "secret";
+                if (File.Exists(runtimeConf))
+                    File.Delete(runtimeConf);
 
-            using var proc = Process.Start(psi)!;
-            proc.WaitForExit(5000);
-            Assert.Equal(0, proc.ExitCode);
-            Assert.Equal("--create", File.ReadAllText(argvOut).Trim());
-            Assert.False(File.Exists(runtimeConf), "dcrwallet --create must not synthesize a runtime config");
+                var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet {flag}")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+                psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
+                psi.Environment["BTCPAY_DCR_RPC_USERNAME"] = "btcpay";
+                psi.Environment["BTCPAY_DCR_RPC_PASSWORD"] = "rpc-secret";
+                psi.Environment["BTCPAY_DCR_WALLET_PASSPHRASE"] = "secret";
+
+                using var proc = Process.Start(psi)!;
+                proc.WaitForExit(5000);
+                Assert.Equal(0, proc.ExitCode);
+                Assert.Equal(flag, File.ReadAllText(argvOut).Trim());
+                Assert.False(File.Exists(runtimeConf), $"dcrwallet {flag} must not synthesize a runtime config");
+            }
         }
         finally
         {
@@ -427,6 +435,57 @@ public static class DockerEntrypointTests
                 Assert.Equal(0, symProc.ExitCode, $"Entrypoint failed with dangling cert symlink: {symErr}");
                 Assert.False(File.Exists(target), "Entrypoint must not follow dangling symlink at DCRWALLET_RPC_CERT");
             }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [UnitTest]
+    public static void Entrypoint_WatchOnlyStartupOmitsPassDirectiveWhenPassphraseUnset()
+    {
+        var root = FindRepoRoot();
+        var entrypoint = Path.Combine(root, "docker-entrypoint.sh");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dcr-ep-wo-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var stubBin = Path.Combine(tempDir, "dcrwallet");
+            var confCopy = Path.Combine(tempDir, "conf-copy.txt");
+            var runtimeConf = Path.Combine(tempDir, "runtime.conf");
+
+            File.WriteAllText(stubBin, $"""
+                #!/bin/sh
+                cp "{runtimeConf}" "{confCopy}" 2>/dev/null || true
+                """);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stubBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var psi = new ProcessStartInfo("/bin/sh", $"\"{entrypoint}\" dcrwallet --spv --gaplimit=200")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.Environment["PATH"] = $"{tempDir}:{Environment.GetEnvironmentVariable("PATH")}";
+            psi.Environment["DCRWALLET_CONFIG_FILE"] = Path.Combine(tempDir, "nonexistent.conf");
+            psi.Environment["DCRWALLET_RUNTIME_CONF"] = runtimeConf;
+            psi.Environment["BTCPAY_DCR_RPC_USERNAME"] = "btcpay";
+            psi.Environment["BTCPAY_DCR_RPC_PASSWORD"] = "strong-rpc-pass";
+            psi.Environment.Remove("BTCPAY_DCR_WALLET_PASSPHRASE");
+
+            using var proc = Process.Start(psi)!;
+            var stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(5000);
+            Assert.Equal(0, proc.ExitCode, $"Watch-only startup failed: {stderr}");
+
+            var conf = File.ReadAllText(confCopy);
+            Assert.Contains("username=\"btcpay\"", conf);
+            Assert.Contains("password=\"strong-rpc-pass\"", conf);
+            Assert.False(conf.Contains("pass=", StringComparison.Ordinal),
+                "Watch-only startup without BTCPAY_DCR_WALLET_PASSPHRASE must not emit pass= (dcrwallet exits if pass is set on a watching-only wallet)");
         }
         finally
         {

@@ -67,6 +67,9 @@ public static class DecredPaymentMethodHandlerTests
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse(
                     """{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse(
+                    """{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             if (method == "getnewaddress")
             {
                 getNewAddressCalls++;
@@ -222,6 +225,8 @@ public static class DecredPaymentMethodHandlerTests
                 return StubHttpMessageHandler.JsonResponse("""{"result":{"version":1,"blocks":100,"balance":0,"txfee":0},"error":null}""");
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse("""{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse("""{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             if (method == "getnewaddress")
             {
                 requestedAcct = (string)json["params"]![0];
@@ -339,6 +344,8 @@ public static class DecredPaymentMethodHandlerTests
                 return StubHttpMessageHandler.JsonResponse("""{"result":{"version":1,"blocks":100,"balance":0,"txfee":0},"error":null}""");
             if (method == "syncstatus")
                 return StubHttpMessageHandler.JsonResponse("""{"result":{"synced":true,"initialblockdownload":false,"headersfetchprogress":1.0},"error":null}""");
+            if (method == "walletinfo")
+                return StubHttpMessageHandler.JsonResponse("""{"result":{"daemonconnected":true,"spv":true,"unlocked":true,"cointype":42,"txfee":0.0001},"error":null}""");
             if (method == "getnewaddress")
                 return StubHttpMessageHandler.JsonResponse("""{"result":null,"error":{"code":-4,"message":"wallet error for secret-internal-acct"}}""");
             throw new InvalidOperationException($"Unexpected method {method}");

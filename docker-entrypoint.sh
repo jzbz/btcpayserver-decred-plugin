@@ -9,7 +9,7 @@ fi
 # Pass through interactive/utility modes or explicit --configfile unchanged.
 for arg in "$@"; do
     case "$arg" in
-        --create|--createtemp|-V|--version|-h|--help|-C|--configfile|--configfile=*|-C*)
+        --create|--createwatchingonly|--createtemp|-V|--version|-h|--help|-C|--configfile|--configfile=*|-C*)
             exec "$@"
             ;;
     esac

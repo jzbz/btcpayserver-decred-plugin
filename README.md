@@ -7,8 +7,9 @@ The plugin talks directly to `dcrwallet` (in SPV mode) via JSON-RPC — no `dcrd
 ## Features
 
 - **Direct SPV wallet integration:** polls `dcrwallet` for sync status, block height, and incoming payments, reconciling confirmations as well as evicted or conflicted transactions.
-- **Native BTCPay v2 UI:** store wallet overview with live sync progress bar, spendable/total/unconfirmed balances, QR code receive panel (`Address` and `decred:` payment link tabs), send form with a `Max` spendable helper, recent account transactions with block explorer links, and invoice payment details.
-- **Per-store accounts & admin isolation:** server administrators can create `dcrwallet` accounts, assign an account per store, generate receive addresses, inspect recent transactions, and send funds; non-admin store owners can enable/disable DCR payments and configure confirmation thresholds without accessing the shared wallet.
+- **Watch-only (`dpub`) mode & BIP-39 / hardware wallet support:** works with `dcrwallet --createwatchingonly` (zero private keys on the server — accepts any account-level `dpub` / `tpub` from a 24-word BIP-39 wallet, hardware wallet, or Decrediton) and supports importing additional per-store `dpub` watch-only accounts directly from the admin UI. Watch-only mode is detected automatically, hiding hot-wallet `Send` and seed-account creation actions.
+- **Native BTCPay v2 UI:** store wallet overview with live sync progress bar, confirmed/spendable/total/unconfirmed balances, QR code receive panel (`Address` and `decred:` payment link tabs), send form with a `Max` spendable helper (hot wallets), recent account transactions with block explorer links, and invoice payment details.
+- **Per-store accounts & admin isolation:** server administrators can create `dcrwallet` accounts (hot wallets) or import watch-only `dpub` accounts (hot or watch-only wallets), assign an account per store, generate receive addresses, inspect recent transactions, and send funds (hot wallets); non-admin store owners can enable/disable DCR payments and configure confirmation thresholds without accessing the shared wallet.
 - **Rates & block explorer:** ships a built-in `decred` rate provider (Kraken `DCR/USD` + `BTC/USD` primary, with automatic fallback to CoinGecko, CoinPaprika, KuCoin, and Gate.io — KuCoin/Gate.io emergency fallbacks quote USDT as a USD proxy for `DCR_USD` while `DCR_BTC` cancels USDT out) covering `DCR_USD`, `DCR_BTC`, and non-USD currencies via `DCR_BTC * BTC_X`, and links transactions to `dcrdata.decred.org` (mainnet) or `testnet.dcrdata.org` (non-mainnet).
 
 ## Deployment
@@ -19,15 +20,29 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
 1. SSH into your BTCPay Server host as `root` (with `/etc/profile.d/btcpay-env.sh` loaded).
 
-2. Create the wallet. This only needs to be done once:
+2. Create the wallet. This only needs to be done once. Choose **watch-only** (recommended — no private keys on the server, works with BIP-39 and hardware wallets) or **hot wallet**:
 
-   ```bash
-   cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
-   docker run -it --rm -v generated_dcr_wallet:/home/decred/.dcrwallet \
-     "${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}" dcrwallet --create
-   ```
+   - **Option A — Watch-only wallet (`dpub`, recommended):** export an account-level extended public key (`dpub` for mainnet, `tpub` for testnet — e.g. `m/44'/42'/0'` or a dedicated merchant account) from your BIP-39 wallet, hardware wallet, or Decrediton (`dcrctl --wallet getmasterpubkey <account>`), then run:
 
-   Set a passphrase and **save the seed phrase** — this is the wallet backup. To restore an existing wallet, answer "yes" when asked if you have an existing seed.
+     ```bash
+     cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
+     docker run -it --rm -v generated_dcr_wallet:/home/decred/.dcrwallet \
+       "${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}" dcrwallet --createwatchingonly
+     ```
+
+     Paste the `dpub...` key when prompted and answer **`n`** to adding an extra encryption layer for public data so `dcrwallet` starts unattended without a passphrase. Never paste a private key (`dprv`) or seed phrase here.
+
+     > **Gap-limit note for external/hardware wallets:** BTCPay generates a fresh address per invoice with `gapPolicy="ignore"`. If a store accumulates more than 20 consecutive unpaid invoices, raise the gap limit on your external/hardware wallet (or run `accountsyncaddressindex` on Decrediton/`dcrwallet`) when sweeping funds so later paid addresses are discovered.
+
+   - **Option B — Hot wallet (private keys on server):**
+
+     ```bash
+     cd "$BTCPAY_BASE_DIRECTORY/btcpayserver-docker"
+     docker run -it --rm -v generated_dcr_wallet:/home/decred/.dcrwallet \
+       "${BTCPAY_DCR_IMAGE:-ghcr.io/jzbz/decred:2.1.7}" dcrwallet --create
+     ```
+
+     Set a passphrase and **save the seed phrase** — this is the wallet backup. To restore an existing wallet, answer "yes" when asked if you have an existing seed (you can also enter an optional wallet birthday to speed up the initial rescan).
 
    > **Upgrading from an older root-based image:** the container now runs as unprivileged user `decred` (UID/GID `10001`) with its data directory at `/home/decred/.dcrwallet`. Before switching an existing `generated_dcr_wallet` volume from `/root/.dcrwallet`, update ownership once:
    > ```bash
@@ -47,20 +62,35 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
 
    Create two `0600` credential files alongside `$BTCPAY_BASE_DIRECTORY/.env`. Keeping them outside `.env` prevents `btcpay-setup.sh` and `btcpay-update.sh` from wiping them (both scripts rewrite `.env` from their own variable allowlist), and separating the wallet passphrase ensures the `btcpayserver` container never receives it:
 
-   ```bash
-   (
-     umask 077
-     cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-rpc"
-   BTCPAY_DCR_RPC_USERNAME=btcpay
-   BTCPAY_DCR_RPC_PASSWORD=change-me-to-a-strong-password
-   EOF
-     cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-wallet"
-   BTCPAY_DCR_WALLET_PASSPHRASE=your-wallet-passphrase
-   EOF
-   )
-   ```
+   - **For watch-only wallets (Option A):** set RPC credentials and leave `.env.decred-wallet` empty (do **not** set `BTCPAY_DCR_WALLET_PASSPHRASE` — `dcrwallet` exits if `pass` is configured on a watch-only wallet):
 
-   Use the exact passphrase you set in step 2. Because `env_file` values are not shell-expanded, `$` and backticks are safe; if a value contains spaces, `#`, quotes, or leading/trailing whitespace, wrap it in single quotes (`'...'`) per Docker Compose `env_file` syntax. The container entrypoint writes Go-quoted INI values under `[Application Options]` into a `0600` runtime config file so secrets never appear in process arguments.
+     ```bash
+     (
+       umask 077
+       cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-rpc"
+     BTCPAY_DCR_RPC_USERNAME=btcpay
+     BTCPAY_DCR_RPC_PASSWORD=change-me-to-a-strong-password
+     EOF
+       : > "$BTCPAY_BASE_DIRECTORY/.env.decred-wallet"
+     )
+     ```
+
+   - **For hot wallets (Option B):** set both RPC credentials and the wallet passphrase from step 2:
+
+     ```bash
+     (
+       umask 077
+       cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-rpc"
+     BTCPAY_DCR_RPC_USERNAME=btcpay
+     BTCPAY_DCR_RPC_PASSWORD=change-me-to-a-strong-password
+     EOF
+       cat <<'EOF' > "$BTCPAY_BASE_DIRECTORY/.env.decred-wallet"
+     BTCPAY_DCR_WALLET_PASSPHRASE=your-wallet-passphrase
+     EOF
+     )
+     ```
+
+   Because `env_file` values are not shell-expanded, `$` and backticks are safe; if a value contains spaces, `#`, quotes, or leading/trailing whitespace, wrap it in single quotes (`'...'`) per Docker Compose `env_file` syntax. The container entrypoint writes Go-quoted INI values under `[Application Options]` into a `0600` runtime config file so secrets never appear in process arguments.
 
 4. Enable the custom fragment and apply the stack:
 
@@ -94,9 +124,9 @@ If you already run BTCPay Server via [btcpayserver-docker](https://github.com/bt
    - Download `BTCPayServer.Plugins.Decred.btcpay` (and verify `SHA256SUMS` with `SHA256SUMS.asc`).
    - In your BTCPay Server admin panel, open **Server Settings > Plugins**, use **Upload Plugin** to upload `BTCPayServer.Plugins.Decred.btcpay`, and restart BTCPay Server when prompted.
 
-6. Open **Wallets > Decred** in your store's sidebar to check the sync status, enable DCR payments, and optionally create or assign a dedicated `dcrwallet` account for the store. Once `dcrwallet` is synced, the store is ready to accept DCR.
+6. Open **Wallets > Decred** in your store's sidebar to check the sync status, enable DCR payments, and assign a `dcrwallet` account for the store. Server administrators can create seed-derived accounts (hot wallets) or use **Import Watch-Only Account (dpub)** to add separate per-store `dpub` accounts (works in both watch-only and hot wallets). Once `dcrwallet` is synced, the store is ready to accept DCR.
 
-7. Create an invoice and select Decred as the payment method. Server administrators can use the **Receive** and **Send** actions on the **Wallets > Decred** page (or **Wallets > Decred > Send**) to manage wallet funds.
+7. Create an invoice and select Decred as the payment method. Server administrators can use **Receive** on **Wallets > Decred** (and **Send** on hot wallets; watch-only wallets spend from your external or hardware wallet).
 
 ### Manual deployment
 

@@ -13,9 +13,13 @@
         _ => "pending"
     };
 
-    <h5 class="d-flex align-items-center fw-semibold">
-        <span class="me-2 btcpay-status btcpay-status--@status"></span>
+    <h5 class="d-flex align-items-center gap-2 fw-semibold">
+        <span class="btcpay-status btcpay-status--@status"></span>
         <span>Decred (@cryptoCode)</span>
+        @if (summary is { IsWatchingOnly: true })
+        {
+            <span class="badge bg-info text-dark fw-normal">Watch-only</span>
+        }
     </h5>
     @if (summary == null || !summary.WalletAvailable)
     {
